@@ -43,6 +43,7 @@ const emailService = {
 			timeSort,
 			allReceive,
 			full,
+			folderId,
 			text,
 			searchType,
 			startDate,
@@ -55,6 +56,7 @@ const emailService = {
 		timeSort = Number(timeSort);
 		accountId = Number(accountId);
 		allReceive = Number(allReceive);
+		folderId = folderId !== undefined && folderId !== null && folderId !== '' ? Number(folderId) : undefined;
 		full = Number(full);
 
 		if (isNaN(type)) {
@@ -91,6 +93,7 @@ const emailService = {
 			allReceive,
 			emailId,
 			timeSort,
+			folderId,
 			text,
 			searchType,
 			startDate,
@@ -102,6 +105,7 @@ const emailService = {
 			type,
 			allReceive,
 			withCursor: false,
+			folderId,
 			text,
 			searchType,
 			startDate,
@@ -224,6 +228,7 @@ const emailService = {
 		allReceive,
 		emailId,
 		timeSort,
+		folderId,
 		withCursor = true,
 		text,
 		searchType,
@@ -238,6 +243,9 @@ const emailService = {
 		];
 		if (!allReceive) {
 			conditions.push(eq(email.accountId, accountId));
+		}
+		if (folderId !== undefined && folderId !== null) {
+			conditions.push(eq(email.folderId, folderId));
 		}
 		if (withCursor && emailId) {
 			conditions.push(timeSort ? gt(email.emailId, emailId) : lt(email.emailId, emailId));
