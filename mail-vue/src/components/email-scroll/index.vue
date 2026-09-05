@@ -333,6 +333,7 @@ import {useI18n} from "vue-i18n";
 import {EmailUnreadEnum} from "@/enums/email-enum.js";
 import { UseVirtualList } from '@vueuse/components'
 import { useScroll } from '@vueuse/core'
+import {callWriter} from "@/utils/writer-utils.js";
 import {emailMoveFolder, emailSetTags} from "@/request/email.js";
 import {folderList as fetchFolderList, folderAdd as fetchFolderAdd} from "@/request/folder.js";
 import {tagList as fetchTagList, tagAdd as fetchTagAdd} from "@/request/tag.js";
@@ -601,13 +602,13 @@ window.addEventListener('wheel', (event) => {
 function openReply(email) {
   const fullEmail = emailStore.detailMap[email.emailId]
   if (!fullEmail) return
-  uiStore.writerRef.openReply(fullEmail)
+  callWriter(uiStore, 'openReply', fullEmail)
 }
 
 function openForward(email) {
   const fullEmail = emailStore.detailMap[email.emailId]
   if (!fullEmail) return
-  uiStore.writerRef.openForward(fullEmail)
+  callWriter(uiStore, 'openForward', fullEmail)
 }
 
 function visibleChange(e) {
