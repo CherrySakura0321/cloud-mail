@@ -5,9 +5,9 @@
       <Icon v-perm="'email:delete'" class="icon" icon="uiw:delete" width="16" height="16" @click="handleDelete"/>
       <span class="star" v-if="emailStore.contentData.showStar">
         <Icon class="icon" @click="changeStar" v-if="email.isStar" icon="fluent-color:star-16" width="20" height="20"/>
-        <Icon class="icon" @click="changeStar" v-else icon="solar:star-line-duotone" width="18" height="18"/>
+        <Icon class="icon" @click="changeStar" v-else icon="solar:star-line-duotone" width="18.5" height="18.5"/>
       </span>
-      <Icon class="icon" v-if="emailStore.contentData.showReply" v-perm="'email:send'"  @click="openReply" icon="la:reply" width="21" height="21" />
+      <Icon class="icon" v-if="emailStore.contentData.showReply" v-perm="'email:send'"  @click="openReply" icon="fluent-mdl2:reply" width="19" height="19" />
       <Icon class="icon" v-if="emailStore.contentData.showReply" v-perm="'email:send'"  @click="openForward" icon="iconoir:arrow-up-right" width="20" height="20" />
       <el-popover v-perm="'ai:use'" placement="bottom" trigger="click" :width="120" v-model:visible="aiPopoverVisible">
         <template #reference>
@@ -30,14 +30,22 @@
         </div>
         <div class="content">
           <div class="email-info">
-            <div>
+            <div class="address-meta">
               <div class="send"><span class="send-source">{{$t('from')}}</span>
-                <div class="send-name">
+                <div class="send-name" ref="sendNameRef" :class="{ 'is-wrapped': senderWrapped }">
                   <span class="send-name-title">{{ email.name }}</span>
-                  <span><{{ email.sendEmail }}></span>
+                  <span class="send-email"><{{ email.sendEmail }}></span>
+                  <span class="sent-via" v-if="sentViaEmail">
+                    <el-tooltip effect="dark" :content="$t('sentVia', { email: sentViaEmail })">
+                      <span>
+                        <el-tag size="small" disable-transitions>{{ $t('sentViaTag') }}</el-tag>
+                      </span>
+                    </el-tooltip>
+                  </span>
                 </div>
               </div>
               <div class="receive"><span class="source">{{$t('recipient')}}</span><span class="receive-email">{{  formateReceive(email.recipient) }}</span></div>
+              <div class="receive" v-if="ccText"><span class="source">{{$t('cc')}}</span><span class="receive-email">{{ ccText }}</span></div>
               <div class="date">
                 <div>{{ formatDetailDate(email.createTime) }}</div>
               </div>
@@ -71,11 +79,11 @@
             <el-alert v-if="email.status === 4" :closable="false" :title="$t('complained')" class="email-msg" type="warning" show-icon />
             <el-alert v-if="email.status === 5" :closable="false" :title="$t('delayed')" class="email-msg" type="warning" show-icon />
           </div>
-          <el-scrollbar class="htm-scrollbar" :class="email.attList.length === 0 ? 'bottom-distance' : ''">
+          <el-scrollbar class="htm-scrollbar" :class="!email.attList?.length ? 'bottom-distance' : ''">
             <ShadowHtml class="shadow-html" :html="formatImage(email.content)" v-if="email.content" />
             <pre v-else class="email-text" >{{email.text}}</pre>
           </el-scrollbar>
-          <div class="att" v-if="email.attList.length > 0">
+          <div class="att" v-if="email.attList?.length > 0">
             <div class="att-title">
               <span>{{$t('attachments')}}</span>
               <span>{{$t('attCount',{total: email.attList.length})}}</span>
@@ -149,7 +157,7 @@
 <script setup>
 import ShadowHtml from '@/components/shadow-html/index.vue'
 import AiDialog from '@/components/ai-dialog/index.vue'
-import {reactive, ref, watch, onMounted, onUnmounted} from "vue";
+import {computed, reactive, ref, watch, onMounted, onUnmounted, nextTick} from "vue";
 import {useRouter} from 'vue-router'
 import {ElMessage, ElMessageBox} from 'element-plus'
 import {emailDelete, emailRead, emailMoveFolder, emailSetTags} from "@/request/email.js";
@@ -173,12 +181,17 @@ import {useI18n} from "vue-i18n";
 import {EmailUnreadEnum} from "@/enums/email-enum.js";
 import {callWriter} from "@/utils/writer-utils.js";
 
+const { t } = useI18n()
+
 const uiStore = useUiStore();
 const settingStore = useSettingStore();
 const accountStore = useAccountStore();
 const emailStore = useEmailStore();
 const router = useRouter()
-const email = emailStore.contentData.email
+const sendNameRef = ref(null)
+const senderWrapped = ref(false)
+let senderResizeObserver = null
+
 const showPreview = ref(false)
 const srcList = reactive([])
 const aiDialogVisible = ref(false)
@@ -186,28 +199,125 @@ const aiAction = ref('')
 const aiContent = ref('')
 const aiMetadata = ref({})
 
-const { t } = useI18n()
+
+const email = computed(() => emailStore.contentData.email || {
+  emailId: 0,
+  attList: [],
+  content: '',
+  text: '',
+  recipient: '[]',
+})
+
+const ccText = computed(() => formateReceive(email.value.cc))
+
+const sentViaEmail = computed(() => {
+  const raw = String(email.value.senderEmail || '').trim()
+  if (!raw) return ''
+  const matched = raw.match(/<([^>]+)>/)
+  const address = (matched ? matched[1] : raw).trim()
+  if (!address || address.toLowerCase() === String(email.value.sendEmail || '').trim().toLowerCase()) return ''
+  return address
+})
+
 watch(() => accountStore.currentAccountId, () => {
   handleBack()
 })
 
-onMounted(() => {
-  if (emailStore.contentData.showUnread && email.unread === EmailUnreadEnum.UNREAD) {
-    email.unread = EmailUnreadEnum.READ;
-    emailRead([email.emailId]);
+let readRequesting = false
+
+function contentWidth(el) {
+  const range = document.createRange()
+  range.selectNodeContents(el)
+  const width = range.getBoundingClientRect().width
+  range.detach()
+  return width
+}
+
+function updateSenderWrap() {
+  const root = sendNameRef.value
+  if (!root) return
+  const name = root.querySelector('.send-name-title')
+  const mail = root.querySelector('.send-email')
+  const tag = root.querySelector('.sent-via')
+  if (!name || !mail) {
+    senderWrapped.value = false
+    return
   }
+  const gap = 6
+  let need = contentWidth(name) + gap + contentWidth(mail)
+  if (tag) need += gap + contentWidth(tag)
+  senderWrapped.value = need > root.clientWidth + 0.5
+}
+
+
+function tryMarkRead() {
+  if (!emailStore.contentData.showUnread || readRequesting) return
+  const current = email.value
+  if (!current?.emailId || current.unread !== EmailUnreadEnum.UNREAD) return
+
+  // 等详情数据就绪（detailMap 已写入，或正文已有内容）再标已读
+  const full = emailStore.detailMap[current.emailId]
+  const detailReady = !!full || !!(current.content || current.text)
+  if (!detailReady) return
+
+  readRequesting = true
+  const emailId = current.emailId
+  current.unread = EmailUnreadEnum.READ
+  if (emailStore.detailMap[emailId]) {
+    emailStore.detailMap[emailId].unread = EmailUnreadEnum.READ
+  }
+  emailStore.markListRead(emailId)
+  emailRead([emailId]).finally(() => {
+    readRequesting = false
+  })
+}
+
+watch(
+  () => [
+    email.value?.emailId,
+    email.value?.content,
+    email.value?.text,
+    emailStore.detailMap[email.value?.emailId]
+  ],
+  () => tryMarkRead(),
+  { flush: 'post' }
+)
+
+watch(
+  () => [email.value?.name, email.value?.sendEmail, sentViaEmail.value],
+  () => nextTick(updateSenderWrap)
+)
+
+onMounted(() => {
+  tryMarkRead()
+  window.addEventListener('keydown', handleKeyDown);
+  senderResizeObserver = new ResizeObserver(() => updateSenderWrap())
+  if (sendNameRef.value) senderResizeObserver.observe(sendNameRef.value)
+  nextTick(updateSenderWrap)
 })
 
 onUnmounted(() => {
   emailStore.contentData.showUnread = false;
+  readRequesting = false
+  window.removeEventListener('keydown', handleKeyDown);
+  senderResizeObserver?.disconnect()
 })
 
+function handleKeyDown(event) {
+  if (event.key !== 'Escape') return;
+  if (showPreview.value) return;
+  if (document.querySelector('.el-message-box')) return;
+  const writeBox = document.querySelector('.write-box');
+  if (writeBox && writeBox.offsetParent !== null) return;
+  handleBack();
+}
+
 function openReply() {
-  callWriter(uiStore, 'openReply', email)
+  callWriter(uiStore, 'openReply', email.value)
 }
 
 function openForward() {
-  callWriter(uiStore, 'openForward', email)
+  callWriter(uiStore, 'openForward', email.value)
 }
 
 const aiPopoverVisible = ref(false)
@@ -220,20 +330,20 @@ function triggerAiAction(action) {
 function handleAiAction(command) {
   aiAction.value = command
   const domain = settingStore.settings.r2Domain
-  aiContent.value = email.content
-    ? email.content.replace(/{{domain}}/g, toOssDomain(domain) + '/')
-    : email.text || ''
+  aiContent.value = email.value.content
+    ? email.value.content.replace(/{{domain}}/g, toOssDomain(domain) + '/')
+    : email.value.text || ''
   aiMetadata.value = {
-    from: `${email.name} <${email.sendEmail}>`,
-    to: formateReceive(email.recipient),
-    date: email.createTime
+    from: `${email.value.name} <${email.value.sendEmail}>`,
+    to: formateReceive(email.value.recipient),
+    date: email.value.createTime
   }
   aiDialogVisible.value = true
 }
 
 function handleAiInsert(aiContent) {
   if (aiAction.value === 'reply') {
-    callWriter(uiStore, 'openReply', email, aiContent)
+    callWriter(uiStore, 'openReply', email.value, aiContent)
   }
 }
 
@@ -260,32 +370,33 @@ function isImage(filename) {
 }
 
 function formateReceive(recipient) {
+  if (!recipient) return ''
   recipient = JSON.parse(recipient)
   return recipient.map(item => item.address).join(', ')
 }
 
 function changeStar() {
-  if (email.isStar) {
-    email.isStar = 0;
-    starCancel(email.emailId).then(() => {
-      email.isStar = 0;
-      emailStore.cancelStarEmailId = email.emailId
+  if (email.value.isStar) {
+    email.value.isStar = 0;
+    starCancel(email.value.emailId).then(() => {
+      email.value.isStar = 0;
+      emailStore.cancelStarEmailId = email.value.emailId
       setTimeout(() => emailStore.cancelStarEmailId = 0)
-      emailStore.starScroll?.deleteEmail([email.emailId])
+      emailStore.starScroll?.deleteEmail([email.value.emailId])
     }).catch((e) => {
       console.error(e)
-      email.isStar = 1;
+      email.value.isStar = 1;
     })
   } else {
-    email.isStar = 1;
-    starAdd(email.emailId).then(() => {
-      email.isStar = 1;
-      emailStore.addStarEmailId = email.emailId
+    email.value.isStar = 1;
+    starAdd(email.value.emailId).then(() => {
+      email.value.isStar = 1;
+      emailStore.addStarEmailId = email.value.emailId
       setTimeout(() => emailStore.addStarEmailId = 0)
-      emailStore.starScroll?.addItem(email)
+      emailStore.starScroll?.addItem(email.value)
     }).catch((e) => {
       console.error(e)
-      email.isStar = 0;
+      email.value.isStar = 0;
     })
   }
 }
@@ -301,23 +412,23 @@ const handleDelete = () => {
     type: 'warning'
   }).then(() => {
     if (emailStore.contentData.delType === 'logic') {
-      emailDelete(email.emailId).then(() => {
+      emailDelete(email.value.emailId).then(() => {
         ElMessage({
           message: t('delSuccessMsg'),
           type: 'success',
           plain: true,
         })
-        emailStore.deleteIds = [email.emailId]
+        emailStore.deleteIds = [email.value.emailId]
       })
     } else  {
 
-      allEmailDelete(email.emailId).then(() => {
+      allEmailDelete(email.value.emailId).then(() => {
         ElMessage({
           message: t('delSuccessMsg'),
           type: 'success',
           plain: true,
         })
-        emailStore.deleteIds = [email.emailId]
+        emailStore.deleteIds = [email.value.emailId]
       })
     }
 
@@ -339,14 +450,14 @@ watch(showTagDialog, async (v) => {
 })
 
 function isTagChecked(tagId) {
-  return (email.tagList || []).some(t => t.tagId === tagId)
+  return (email.value.tagList || []).some(t => t.tagId === tagId)
 }
 
 async function handleMoveToFolder(f) {
   try {
-    await emailMoveFolder(String(email.emailId), f.folderId)
-    email.folderId = f.folderId
-    email.folderName = f.name
+    await emailMoveFolder(String(email.value.emailId), f.folderId)
+    email.value.folderId = f.folderId
+    email.value.folderName = f.name
     showFolderDialog.value = false
     ElMessage.success(t('folderUpdated'))
   } catch (e) {
@@ -356,9 +467,9 @@ async function handleMoveToFolder(f) {
 
 async function handleRemoveFolder() {
   try {
-    await emailMoveFolder(String(email.emailId), null)
-    email.folderId = null
-    email.folderName = null
+    await emailMoveFolder(String(email.value.emailId), null)
+    email.value.folderId = null
+    email.value.folderName = null
     ElMessage.success(t('folderUpdated'))
   } catch (e) {
     console.error(e)
@@ -367,19 +478,19 @@ async function handleRemoveFolder() {
 
 async function handleToggleTag(tg) {
   try {
-    let currentIds = (email.tagList || []).map(t => t.tagId)
+    let currentIds = (email.value.tagList || []).map(t => t.tagId)
     const idx = currentIds.indexOf(tg.tagId)
     if (idx >= 0) {
       currentIds.splice(idx, 1)
     } else {
       currentIds.push(tg.tagId)
     }
-    await emailSetTags(email.emailId, currentIds)
+    await emailSetTags(email.value.emailId, currentIds)
     if (idx >= 0) {
-      email.tagList = email.tagList.filter(t => t.tagId !== tg.tagId)
+      email.value.tagList = email.value.tagList.filter(t => t.tagId !== tg.tagId)
     } else {
-      email.tagList = email.tagList || []
-      email.tagList.push({tagId: tg.tagId, tagName: tg.name, tagColor: tg.color})
+      email.value.tagList = email.value.tagList || []
+      email.value.tagList.push({tagId: tg.tagId, tagName: tg.name, tagColor: tg.color})
     }
   } catch (e) {
     console.error(e)
@@ -388,9 +499,9 @@ async function handleToggleTag(tg) {
 
 async function handleRemoveTag(tg) {
   try {
-    let currentIds = (email.tagList || []).map(t => t.tagId).filter(id => id !== tg.tagId)
-    await emailSetTags(email.emailId, currentIds)
-    email.tagList = email.tagList.filter(t => t.tagId !== tg.tagId)
+    let currentIds = (email.value.tagList || []).map(t => t.tagId).filter(id => id !== tg.tagId)
+    await emailSetTags(email.value.emailId, currentIds)
+    email.value.tagList = email.value.tagList.filter(t => t.tagId !== tg.tagId)
   } catch (e) {
     console.error(e)
   }
@@ -400,10 +511,10 @@ async function handleAiClassify() {
   aiPopoverVisible.value = false
   try {
     ElMessage.info(t('aiClassifying'))
-    const res = await aiClassifyReq(email.emailId)
+    const res = await aiClassifyReq(email.value.emailId)
     if (res) {
-      email.folderId = res.folder?.folderId
-      email.folderName = res.folder?.name
+      email.value.folderId = res.folder?.folderId
+      email.value.folderName = res.folder?.name
       ElMessage.success(t('aiClassifySuccess'))
     }
   } catch (e) {
@@ -415,9 +526,9 @@ async function handleAiTag() {
   aiPopoverVisible.value = false
   try {
     ElMessage.info(t('aiTagging'))
-    const res = await aiTagReq(email.emailId)
+    const res = await aiTagReq(email.value.emailId)
     if (res && res.length > 0) {
-      email.tagList = res.map(tg => ({
+      email.value.tagList = res.map(tg => ({
         tagId: tg.tagId,
         tagName: tg.name,
         tagColor: tg.color
@@ -436,7 +547,7 @@ async function handleAiTag() {
 }
 
 .header-actions {
-  padding: 9px 15px;
+  padding: 9px 15px 9px;
   display: flex;
   align-items: center;
   gap: 20px;
@@ -575,24 +686,50 @@ async function handleAiTag() {
         margin-bottom: 15px;
       }
 
-      .send {
-        display: flex;
-        margin-bottom: 6px;
+      .address-meta {
+        display: grid;
+        grid-template-columns: max-content minmax(0, 1fr);
+        column-gap: 10px;
+        row-gap: 6px;
+        align-items: baseline;
+      }
 
+      .send,
+      .receive {
+        display: contents;
+      }
+
+      .send {
         .send-name {
           color: var(--regular-text-color);
           display: flex;
           flex-wrap: wrap;
-        }
+          align-items: center;
+          column-gap: 6px;
 
-        .send-name-title {
-          padding-right: 5px;
+          .send-email {
+            max-width: 100%;
+            overflow-wrap: anywhere;
+          }
+
+          &.is-wrapped {
+            .send-name-title {
+              order: 1;
+            }
+
+            .sent-via {
+              order: 2;
+            }
+
+            .send-email {
+              order: 3;
+              flex-basis: 100%;
+            }
+          }
         }
       }
 
       .receive {
-        margin-bottom: 6px;
-        display: flex;
         .receive-email {
           max-width: 700px;
           word-break: break-word;
@@ -602,16 +739,15 @@ async function handleAiTag() {
         }
       }
 
-      .send-source {
-        white-space: nowrap;
-        font-weight: bold;
-        padding-right: 10px;
+      .date {
+        grid-column: 1 / -1;
       }
 
+      .send-source,
       .source {
         white-space: nowrap;
         font-weight: bold;
-        padding-right: 10px;
+        text-align: left;
       }
     }
   }
