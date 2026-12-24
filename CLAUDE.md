@@ -9,7 +9,7 @@ Cloud Mail is a self-hosted email service running entirely on Cloudflare (Worker
 - `mail-worker/` — backend: Hono web framework on Cloudflare Workers, Drizzle ORM over D1, email receiving via Cloudflare Email Workers, sending via Resend
 - `mail-vue/` — frontend: Vue 3 + Element Plus + Pinia, built with Vite, served as static assets by the worker
 
-Remotes: `origin` = the user's fork (Sakura520222/cloud-mail), `upstream` = maillab/cloud-mail.
+Remotes: `origin` = the user's fork (CherrySakura0321/cloud-mail), `upstream` = maillab/cloud-mail.
 
 ## Critical Rules
 
