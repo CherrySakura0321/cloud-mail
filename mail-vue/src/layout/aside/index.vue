@@ -33,11 +33,11 @@
 
         <!-- Folders section -->
         <div class="section-header">
-          <span class="section-title">{{$t('folders')}}</span>
+          <button type="button" class="section-title manage-link" @click="router.push({name: 'folder-manage'})">{{$t('folders')}}</button>
           <Icon class="section-add-icon" icon="mdi:plus" width="16" height="16" @click="openAddFolder" />
         </div>
         <el-menu-item v-for="f in folderStore.folders" :key="'folder-'+f.folderId"
-                      @click="router.push({path: '/email-folder/' + f.folderId})"
+                      @click="router.push({name: 'email-folder', params: {folderId: f.folderId}})"
                       :class="route.params.folderId == f.folderId ? 'choose-item' : ''">
           <Icon :icon="f.icon || 'mdi:folder-outline'" width="20" height="20" />
           <span class="menu-name" style="margin-left: 21px">{{f.name}}</span>
@@ -46,11 +46,11 @@
 
         <!-- Tags section -->
         <div class="section-header">
-          <span class="section-title">{{$t('tags')}}</span>
+          <button type="button" class="section-title manage-link" @click="router.push({name: 'tag-manage'})">{{$t('tags')}}</button>
           <Icon class="section-add-icon" icon="mdi:plus" width="16" height="16" @click="openAddTag" />
         </div>
         <el-menu-item v-for="tg in tagStore.tags" :key="'tag-'+tg.tagId"
-                      @click="router.push({path: '/email-tag/' + tg.tagId})"
+                      @click="router.push({name: 'email-tag', params: {tagId: tg.tagId}})"
                       :class="route.params.tagId == tg.tagId ? 'choose-item' : ''">
           <span class="tag-dot" :style="{background: tg.color}"></span>
           <span class="menu-name" style="margin-left: 17px">{{tg.name}}</span>
@@ -108,13 +108,14 @@ import {Icon} from "@iconify/vue";
 import {useSettingStore} from "@/store/setting.js";
 import {useFolderStore} from "@/store/folder.js";
 import {useTagStore} from "@/store/tag.js";
-import {folderAdd, folderDelete} from "@/request/folder.js";
-import {tagAdd, tagDelete} from "@/request/tag.js";
+import {folderDelete} from "@/request/folder.js";
+import {tagDelete} from "@/request/tag.js";
 import {ElMessage, ElMessageBox} from 'element-plus';
 import {useI18n} from "vue-i18n";
 import {onMounted} from "vue";
 import {useUiStore} from "@/store/ui.js";
 import {callWriter} from "@/utils/writer-utils.js";
+import { createMailGroup } from '@/utils/mail-group.js';
 
 const {t} = useI18n();
 const settingStore = useSettingStore();
@@ -129,25 +130,12 @@ function openCompose() {
   callWriter(uiStore, 'open')
 }
 
-onMounted(async () => {
-  try {
-    await folderStore.refreshFolders();
-    await tagStore.refreshTags();
-  } catch {}
+onMounted(() => {
+  void Promise.allSettled([folderStore.refreshFolders(), tagStore.refreshTags()])
 });
 
-async function openAddFolder() {
-  try {
-    const {value} = await ElMessageBox.prompt(t('folderNamePlaceholder'), t('createFolder'), {
-      confirmButtonText: t('createFolder'),
-      cancelButtonText: t('cancel'),
-      inputPattern: /\S+/,
-      inputErrorMessage: t('folderNamePlaceholder')
-    });
-    await folderAdd(value.trim(), '');
-    await folderStore.refreshFolders();
-    ElMessage.success(t('folderCreated'));
-  } catch {}
+function openAddFolder() {
+  return createMailGroup('folder', t)
 }
 
 async function handleDeleteFolder(f) {
@@ -157,23 +145,16 @@ async function handleDeleteFolder(f) {
       {confirmButtonText: t('confirm'), cancelButtonText: t('cancel'), type: 'warning'}
     );
     await folderDelete(f.folderId);
+    if (String(route.params.folderId ?? route.query.folder) === String(f.folderId)) {
+      await router.replace({ name: 'email' })
+    }
     await folderStore.refreshFolders();
     ElMessage.success(t('folderDeleted'));
   } catch {}
 }
 
-async function openAddTag() {
-  try {
-    const {value} = await ElMessageBox.prompt(t('tagNamePlaceholder'), t('createTag'), {
-      confirmButtonText: t('createTag'),
-      cancelButtonText: t('cancel'),
-      inputPattern: /\S+/,
-      inputErrorMessage: t('tagNamePlaceholder')
-    });
-    await tagAdd(value.trim(), '#409EFF');
-    await tagStore.refreshTags();
-    ElMessage.success(t('tagCreated'));
-  } catch {}
+function openAddTag() {
+  return createMailGroup('tag', t)
 }
 
 async function handleDeleteTag(tg) {
@@ -183,6 +164,9 @@ async function handleDeleteTag(tg) {
       {confirmButtonText: t('confirm'), cancelButtonText: t('cancel'), type: 'warning'}
     );
     await tagDelete(tg.tagId);
+    if (String(route.params.tagId ?? route.query.tag) === String(tg.tagId)) {
+      await router.replace({ name: 'email' })
+    }
     await tagStore.refreshTags();
     ElMessage.success(t('tagDeleted'));
   } catch {}
@@ -340,6 +324,15 @@ async function handleDeleteTag(tg) {
   align-items: center;
   justify-content: space-between;
   padding: 10px 20px 4px;
+}
+
+.manage-link {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+  font: inherit;
 }
 
 .section-add-icon {

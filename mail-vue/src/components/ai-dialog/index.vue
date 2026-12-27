@@ -6,12 +6,12 @@
           <Icon class="loading-icon" icon="svg-spinners:ring-resize" width="18" height="18" />
           <span>{{ $t('aiGenerating') }}</span>
         </div>
-        <div v-else-if="result" class="ai-text" v-html="formattedResult"></div>
-        <div v-else-if="error" class="ai-error">
-          <el-alert :title="error" type="error" show-icon :closable="false" />
-        </div>
-        <div v-else class="ai-placeholder">
+        <div v-else-if="result" class="ai-text">{{ result }}</div>
+        <div v-else-if="!error" class="ai-placeholder">
           <span>{{ $t('aiReady') }}</span>
+        </div>
+        <div v-if="error" class="ai-error">
+          <el-alert :title="error" type="error" show-icon :closable="false" />
         </div>
       </div>
       <div v-if="promptVisible" class="ai-prompt-input">
@@ -21,12 +21,12 @@
     <template #footer>
       <div class="ai-footer">
         <div class="ai-footer-left">
-          <el-button v-if="result" @click="copyResult">{{ $t('aiCopy') }}</el-button>
-          <el-button v-if="result" @click="regenerate">{{ $t('aiRegenerate') }}</el-button>
+          <el-button v-if="complete" @click="copyResult">{{ $t('aiCopy') }}</el-button>
+          <el-button v-if="result || error" :disabled="loading" @click="startChat">{{ $t('aiRegenerate') }}</el-button>
         </div>
         <div class="ai-footer-right">
-          <el-button v-if="result && showInsert" type="primary" @click="handleInsert">{{ $t('aiInsertEditor') }}</el-button>
-          <el-button v-if="props.action === 'generate' && !loading && !result" type="primary" @click="startChat">{{ $t('aiGenerate') }}</el-button>
+          <el-button v-if="complete && showInsert" type="primary" @click="handleInsert">{{ $t('aiInsertEditor') }}</el-button>
+          <el-button v-if="props.action === 'generate' && !loading && !result && !error" type="primary" :disabled="!userPrompt.trim()" @click="startChat">{{ $t('aiGenerate') }}</el-button>
           <el-button @click="handleClose">{{ $t('cancel') }}</el-button>
         </div>
       </div>
@@ -35,7 +35,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Icon } from '@iconify/vue'
 import { aiChat } from '@/request/ai.js'
@@ -51,7 +51,7 @@ const props = defineProps({
   promptVisible: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['update:modelValue', 'insert', 'regenerate'])
+const emit = defineEmits(['update:modelValue', 'insert'])
 
 const { t } = useI18n()
 
@@ -63,6 +63,7 @@ const visible = computed({
 const result = ref('')
 const error = ref('')
 const loading = ref(false)
+const complete = computed(() => !loading.value && !error.value && Boolean(result.value.trim()))
 const resultRef = ref(null)
 const userPrompt = ref('')
 let abortController = null
@@ -78,15 +79,13 @@ const dialogTitle = computed(() => {
   return titles[props.action] || t('aiGenerate')
 })
 
-const formattedResult = computed(() => {
-  return result.value.replace(/\n/g, '<br>')
-})
-
 const promptVisible = computed(() => {
   return props.promptVisible || props.action === 'generate'
 })
 
 watch(() => props.modelValue, (val) => {
+  abortController?.abort()
+  abortController = null
   if (val) {
     result.value = ''
     error.value = ''
@@ -94,6 +93,7 @@ watch(() => props.modelValue, (val) => {
     userPrompt.value = ''
   }
 })
+onBeforeUnmount(() => abortController?.abort())
 
 function onOpened() {
   if (props.action && props.action !== 'generate') {
@@ -102,9 +102,8 @@ function onOpened() {
 }
 
 function startChat() {
-  if (abortController) {
-    abortController.abort()
-  }
+  if (props.action === 'generate' && !userPrompt.value.trim()) return
+  abortController?.abort()
 
   result.value = ''
   error.value = ''
@@ -125,7 +124,6 @@ function startChat() {
   abortController = aiChat(params, {
     onMessage(text) {
       result.value += text
-      loading.value = false
       nextTick(() => {
         if (resultRef.value) {
           resultRef.value.scrollTop = resultRef.value.scrollHeight
@@ -142,10 +140,6 @@ function startChat() {
       abortController = null
     }
   })
-}
-
-function regenerate() {
-  startChat()
 }
 
 function handleInsert() {
@@ -170,7 +164,6 @@ function handleClose() {
   visible.value = false
 }
 
-defineExpose({ startChat, regenerate })
 </script>
 
 <style scoped lang="scss">

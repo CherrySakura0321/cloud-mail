@@ -3,7 +3,7 @@ import {useUserStore} from "@/store/user.js";
 export default {
     mounted(el, binding) {
         const userStore = useUserStore();
-        const permKeys = userStore.user.permKeys;
+        const permKeys = userStore.user.permKeys ?? [];
         const value = binding.value;
 
         if (permKeys.includes('*')) {
@@ -21,7 +21,7 @@ export default {
 }
 
 export function hasPerm(permKey) {
-    const {permKeys} = useUserStore().user;
+    const {permKeys = []} = useUserStore().user;
     return permKeys.includes('*') || permKeys.includes(permKey);
 }
 
@@ -34,6 +34,24 @@ export function permsToRouter(permKeys) {
         }
     })
     return routerList;
+}
+
+const permissionRoutes = new Set();
+
+export function syncPermissionRoutes(router, keys) {
+    const routes = permsToRouter(keys);
+    const allowed = new Set(routes.map(route => route.name));
+    for (const name of permissionRoutes) {
+        if (!allowed.has(name)) {
+            router.removeRoute(name);
+            permissionRoutes.delete(name);
+        }
+    }
+    for (const route of routes) {
+        if (permissionRoutes.has(route.name)) continue;
+        router.addRoute('layout', route);
+        permissionRoutes.add(route.name);
+    }
 }
 
 const routers = {
@@ -106,26 +124,6 @@ const routers = {
         meta: {
             title: 'allMail',
             name: 'all-email',
-            menu: true
-        }
-    }],
-    'folder:query': [{
-        path: '/folder-manage',
-        name: 'folder-manage',
-        component: () => import('@/views/folder/index.vue'),
-        meta: {
-            title: 'folderManage',
-            name: 'folder-manage',
-            menu: true
-        }
-    }],
-    'tag:query': [{
-        path: '/tag-manage',
-        name: 'tag-manage',
-        component: () => import('@/views/tag/index.vue'),
-        meta: {
-            title: 'tagManage',
-            name: 'tag-manage',
             menu: true
         }
     }],

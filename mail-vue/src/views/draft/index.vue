@@ -84,9 +84,9 @@ async function deleteDraft(draftIds) {
 }
 
 async function jumpContent(email) {
-  const att = await db.value.att.get(email.draftId)
-  email.attachments = att.attachments
-  callWriter(uiStore, 'openDraft', email);
+  const database = db.value
+  const att = await database.att.get(email.draftId)
+  if (db.value === database) callWriter(uiStore, 'openDraft', { ...email, attachments: att?.attachments ?? [] })
 }
 
 </script>

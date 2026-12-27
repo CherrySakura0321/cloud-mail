@@ -1,12 +1,37 @@
 <template>
   <div class="editor-box" :class="showLoading ? 'editor-box-loading' : ''">
     <loading class="loading" v-if="showLoading"/>
-    <textarea v-else style="outline: none" :id="editorId" ref="editorRef"></textarea>
+    <textarea v-show="!showLoading" style="outline: none" :id="editorId" ref="editorRef"></textarea>
   </div>
 </template>
 
+<script>
+let scriptPromise
+
+function loadTinyMce() {
+  if (window.tinymce) return Promise.resolve()
+  if (!scriptPromise) {
+    scriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script')
+      script.src = import.meta.env.BASE_URL + 'tinymce/tinymce.min.js'
+      script.onload = resolve
+      script.onerror = () => {
+        script.remove()
+        reject(new Error('Editor script could not load'))
+      }
+      document.head.appendChild(script)
+    }).catch(error => {
+      scriptPromise = undefined
+      throw error
+    })
+  }
+  return scriptPromise
+}
+</script>
+
 <script setup>
-import {ref, onMounted, onBeforeUnmount, watch, nextTick, shallowRef, defineEmits, computed} from 'vue';
+import {ref, onMounted, onBeforeUnmount, watch, nextTick, shallowRef, computed} from 'vue';
+import { ElMessage } from 'element-plus'
 import loading from "@/components/loading/index.vue";
 import {useI18n} from 'vue-i18n'
 import {useUiStore} from '@/store/ui.js'
@@ -16,7 +41,8 @@ defineExpose({
   clearEditor,
   focus,
   getContent,
-  setContent
+  setContent,
+  insertContent
 })
 
 const props = defineProps({
@@ -31,20 +57,22 @@ const props = defineProps({
 });
 
 
-const {locale} = useI18n()
-const emit = defineEmits(['change','focus']);
+const {locale, t} = useI18n()
+const emit = defineEmits(['change', 'focus', 'ready']);
 const editor = shallowRef(null);
 const isInitialized = ref(false);
 const editorRef = ref(null);
 const showLoading = ref(false);
 const uiStore = useUiStore();
 const settingStore = useSettingStore();
+let generation = 0
 
 onMounted(() => {
   initTinyMCE();
 });
 
 onBeforeUnmount(() => {
+  generation++
   destroyEditor();
 });
 
@@ -55,8 +83,7 @@ watch(() => props.defValue, (newValue) => {
 });
 
 watch(() => [uiStore.dark, settingStore.lang], () => {
-  destroyEditor();
-  initEditor();
+  void initTinyMCE();
 });
 
 const language = computed(() => {
@@ -73,28 +100,27 @@ function clearEditor() {
   }
 }
 
-function initTinyMCE() {
-  if (window.tinymce) {
-    showLoading.value = false;
-    nextTick(() => initEditor());
-  } else {
-    showLoading.value = true;
-    const script = document.createElement('script');
-    script.src = '/tinymce/tinymce.min.js';
-    script.onload = () => {
-      showLoading.value = false;
-      nextTick(() => initEditor());
-    };
-    script.onerror = () => {
-      showLoading.value = false;
-    };
-    document.head.appendChild(script);
+async function initTinyMCE() {
+  const version = ++generation
+  destroyEditor()
+  showLoading.value = true
+  try {
+    await loadTinyMce()
+    if (version !== generation) return
+    showLoading.value = false
+    await nextTick()
+    if (version === generation && editorRef.value) await initEditor(version)
+  } catch {
+    if (version === generation) {
+      showLoading.value = false
+      ElMessage.error(t('editorLoadFailed'))
+    }
   }
 }
 
-function initEditor() {
-  window.tinymce.init({
-    selector: `#${props.editorId}`,
+function initEditor(version) {
+  return window.tinymce.init({
+    target: editorRef.value,
     statusbar: false,
     height: "100%",
     auto_focus: true,
@@ -102,7 +128,7 @@ function initEditor() {
     //remove_script_host: false, // 阻止删除 URL 中的域名
     forced_root_block: 'div',
     skin: `${uiStore.dark ? 'oxide-dark' : 'oxide'}`,
-    content_css: `/tinymce/css/index.css,${uiStore.dark ? 'dark' : 'default'}`,
+    content_css: `${import.meta.env.BASE_URL}tinymce/css/index.css,${uiStore.dark ? 'dark' : 'default'}`,
     content_style: `:root {
          --scrollbar-track-color: ${uiStore.dark ? '#141414' : '#FFFFFF'};
          --scrollbar-thumb-color: ${uiStore.dark ? '#8D9095' : '#A8ABB2'};
@@ -118,11 +144,16 @@ function initEditor() {
     license_key: 'gpl',
     noneditable_class: 'mceNonEditable',
     setup: (ed) => {
-      editor.value = ed;
+      if (version === generation) editor.value = ed;
       ed.on('init', () => {
+        if (version !== generation) {
+          ed.remove()
+          return
+        }
         ed.setContent(props.defValue);
         isInitialized.value = true;
         showLoading.value = false;
+        emit('ready');
       });
       ed.on('input change', () => {
         const content = ed.getContent();
@@ -150,7 +181,8 @@ function initEditor() {
         const reader = new FileReader();
         reader.onload = () => {
           const id = 'blobid' + (new Date()).getTime();
-          const blobCache = tinymce.activeEditor.editorUpload.blobCache;
+          if (!editor.value || version !== generation) return;
+          const blobCache = editor.value.editorUpload.blobCache;
           const base64 = reader.result.split(',')[1];
           const blobInfo = blobCache.create(id, file, base64);
           blobCache.add(blobInfo);
@@ -162,8 +194,6 @@ function initEditor() {
 
       input.click();
     }
-  }).catch(() => {
-    showLoading.value = false;
   });
 }
 
@@ -192,6 +222,13 @@ function setContent(content) {
   return false
 }
 
+function insertContent(html) {
+  const current = isInitialized.value && editor.value;
+  if (!current) return false;
+  current.insertContent(html);
+  emit('change', current.getContent(), current.getContent({ format: 'text' }));
+  return true;
+}
 
 function destroyEditor() {
   if (editor.value) {

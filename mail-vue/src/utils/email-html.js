@@ -15,3 +15,18 @@ export function sanitizeEmailHtml(html) {
         ADD_ATTR: ['target'],
     })
 }
+
+export function emailTextFromHtml(html) {
+    const template = document.createElement('template')
+    template.innerHTML = html ?? ''
+    for (const node of template.content.querySelectorAll('script, style, title')) node.remove()
+    for (const node of template.content.querySelectorAll('br')) node.replaceWith('\n')
+    for (const node of template.content.querySelectorAll('div, p, li, tr, blockquote')) node.append('\n')
+    return template.content.textContent.trim()
+}
+
+export function emailTextToHtml(text) {
+    const element = document.createElement('div')
+    element.textContent = text ?? ''
+    return element.innerHTML.replace(/\r\n?|\n/g, '<br>')
+}

@@ -170,7 +170,8 @@ import {useUiStore} from "@/store/ui.js";
 import {Icon} from "@iconify/vue";
 import {cvtR2Url} from "@/utils/convert.js";
 import {loginUserInfo} from "@/request/my.js";
-import {permsToRouter} from "@/perm/perm.js";
+import {syncPermissionRoutes} from "@/perm/perm.js";
+import {clearClientSession} from "@/utils/client-session.js";
 import {useI18n} from "vue-i18n";
 import {oauthBindUser, oauthLinuxDoLogin, oauthGithubLogin, oauthGoogleLogin} from "@/request/ouath.js";
 import {reloadTurnstileScript} from "@/utils/turnstile-script.js";
@@ -499,16 +500,18 @@ const submit = () => {
 }
 
 async function saveToken(token) {
+  clearClientSession()
   localStorage.setItem('token', token)
   refreshWebsiteConfig()
-  const user = await loginUserInfo();
+  const user = await loginUserInfo().catch(error => {
+    if (localStorage.getItem('token') === token) clearClientSession()
+    throw error
+  })
+  if (localStorage.getItem('token') !== token) return
   accountStore.currentAccountId = user.account.accountId;
   accountStore.currentAccount = user.account;
   userStore.user = user;
-  const routers = permsToRouter(user.permKeys);
-  routers.forEach(routerData => {
-    router.addRoute('layout', routerData);
-  });
+  syncPermissionRoutes(router, user.permKeys);
   await router.replace({name: 'layout'})
   uiStore.showNotice()
   oauthLoading.value = false;

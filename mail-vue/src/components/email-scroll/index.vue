@@ -20,10 +20,10 @@
               @click="handleRead"/>
         <Icon class="icon" icon="mdi:folder-outline" width="18" height="18"
               v-if="getSelectedMailsIds().length > 0"
-              @click="openBatchFolderMenu" :title="t('batchMoveFolder')"/>
+              @click="openGroup('folder', true)" :title="t('batchMoveFolder')"/>
         <Icon class="icon" icon="mdi:tag-outline" width="18" height="18"
               v-if="getSelectedMailsIds().length > 0"
-              @click="openBatchTagMenu" :title="t('batchAddTag')"/>
+              @click="openGroup('tag', true)" :title="t('batchAddTag')"/>
       </div>
 
       <div class="header-right">
@@ -226,7 +226,7 @@
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item v-if="['email','star','send'].includes(props.type)" @click="openRightFolderMenu">
+          <el-dropdown-item v-if="['email','star','send'].includes(props.type)" @click="openGroup('folder', false)">
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="mdi:folder-outline" width="18" height="18" />
@@ -234,7 +234,7 @@
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item v-if="['email','star','send'].includes(props.type)" @click="openRightTagMenu">
+          <el-dropdown-item v-if="['email','star','send'].includes(props.type)" @click="openGroup('tag', false)">
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="mdi:tag-outline" width="18" height="18" />
@@ -254,67 +254,34 @@
       </template>
     </el-dropdown>
 
-    <!-- Right-click folder dialog -->
-    <el-dialog v-model="showRightFolderDialog" :title="t('selectFolder')" width="360px" append-to-body>
-      <div class="rc-dialog-list">
-        <div class="rc-dialog-item" v-for="f in rightFolderList" :key="f.folderId" @click="handleRightMoveFolder(f)">
-          <Icon :icon="f.icon || 'mdi:folder-outline'" width="18" height="18" />
-          <span>{{f.name}}</span>
-        </div>
-        <div v-if="rightFolderList.length === 0" class="rc-dialog-empty">{{t('noFolder')}}</div>
+    <el-dialog v-model="showFolderDialog" :title="t(groupBatch ? 'batchMoveFolder' : 'selectFolder')" width="360px" append-to-body>
+      <div v-loading="organizing" class="rc-dialog-list">
+        <button type="button" class="rc-dialog-item" v-for="folder in folderStore.folders" :key="folder.folderId" @click="moveMessages(folder.folderId)">
+          <Icon :icon="folder.icon || 'mdi:folder-outline'" width="18" height="18" />
+          <span>{{ folder.name }}</span>
+        </button>
+        <div v-if="!folderStore.folders.length" class="rc-dialog-empty">{{ t('noFolder') }}</div>
       </div>
       <div class="rc-dialog-footer">
-        <el-button size="small" @click="handleRightCreateFolder"><Icon icon="mdi:plus" width="14" height="14" /> {{t('createFolder')}}</el-button>
+        <el-button size="small" :disabled="organizing" @click="moveMessages(null)">{{ t('removeFolder') }}</el-button>
+        <el-button size="small" :disabled="organizing" @click="createGroup('folder')">{{ t('createFolder') }}</el-button>
       </div>
     </el-dialog>
 
-    <!-- Right-click tag dialog -->
-    <el-dialog v-model="showRightTagDialog" :title="t('selectTags')" width="360px" append-to-body>
-      <div class="rc-dialog-list rc-tag-list">
-        <el-check-tag v-for="tg in rightTagList" :key="tg.tagId"
-                      :checked="isRightTagChecked(tg.tagId)"
-                      @change="handleRightToggleTag(tg)">
-          <span class="tag-dot" :style="{background: tg.color}"></span>
-          {{tg.name}}
+    <el-dialog v-model="showTagDialog" :title="t(groupBatch ? (batchTagMode === 'add' ? 'batchAddTag' : 'batchRemoveTag') : 'selectTags')" width="360px" append-to-body>
+      <div v-if="groupBatch" class="batch-mode-switch">
+        <el-button :type="batchTagMode === 'add' ? 'primary' : ''" :disabled="organizing" @click="batchTagMode = 'add'">{{ t('addTag') }}</el-button>
+        <el-button :type="batchTagMode === 'remove' ? 'primary' : ''" :disabled="organizing" @click="batchTagMode = 'remove'">{{ t('removeTag') }}</el-button>
+      </div>
+      <div v-loading="organizing" class="rc-dialog-list rc-tag-list">
+        <el-check-tag v-for="tag in tagStore.tags" :key="tag.tagId" :checked="!groupBatch && tagChecked(tag.tagId)" @change="changeTag(tag)">
+          <span class="tag-dot" :style="{background: tag.color}"></span>
+          {{ tag.name }}
         </el-check-tag>
-        <div v-if="rightTagList.length === 0" class="rc-dialog-empty">{{t('noFolder')}}</div>
+        <div v-if="!tagStore.tags.length" class="rc-dialog-empty">{{ t('noTags') }}</div>
       </div>
       <div class="rc-dialog-footer">
-        <el-button size="small" @click="handleRightCreateTag"><Icon icon="mdi:plus" width="14" height="14" /> {{t('createTag')}}</el-button>
-      </div>
-    </el-dialog>
-
-    <!-- Batch folder dialog -->
-    <el-dialog v-model="showBatchFolderDialog" :title="t('batchMoveFolder')" width="360px" append-to-body>
-      <div class="rc-dialog-list">
-        <div class="rc-dialog-item" v-for="f in batchFolderList" :key="f.folderId" @click="handleBatchMoveFolder(f)">
-          <Icon :icon="f.icon || 'mdi:folder-outline'" width="18" height="18" />
-          <span>{{f.name}}</span>
-        </div>
-        <div v-if="batchFolderList.length === 0" class="rc-dialog-empty">{{t('noFolder')}}</div>
-      </div>
-      <div class="rc-dialog-footer">
-        <el-button size="small" @click="handleBatchCreateFolder"><Icon icon="mdi:plus" width="14" height="14" /> {{t('createFolder')}}</el-button>
-      </div>
-    </el-dialog>
-
-    <!-- Batch tag dialog -->
-    <el-dialog v-model="showBatchTagDialog" :title="batchTagMode === 'add' ? t('batchAddTag') : t('batchRemoveTag')" width="360px" append-to-body>
-      <div class="batch-mode-switch">
-        <span :class="{active: batchTagMode === 'add'}" @click="batchTagMode = 'add'">{{t('addTag')}}</span>
-        <span :class="{active: batchTagMode === 'remove'}" @click="batchTagMode = 'remove'">{{t('removeTag')}}</span>
-      </div>
-      <div class="rc-dialog-list rc-tag-list">
-        <el-check-tag v-for="tg in batchTagList" :key="tg.tagId"
-                      :checked="false"
-                      @change="handleBatchToggleTag(tg)">
-          <span class="tag-dot" :style="{background: tg.color}"></span>
-          {{tg.name}}
-        </el-check-tag>
-        <div v-if="batchTagList.length === 0" class="rc-dialog-empty">{{t('noFolder')}}</div>
-      </div>
-      <div class="rc-dialog-footer">
-        <el-button size="small" @click="handleBatchCreateTag"><Icon icon="mdi:plus" width="14" height="14" /> {{t('createTag')}}</el-button>
+        <el-button size="small" :disabled="organizing" @click="createGroup('tag')">{{ t('createTag') }}</el-button>
       </div>
     </el-dialog>
   </div>
@@ -332,17 +299,16 @@ import {fromNow} from "@/utils/day.js";
 import {useI18n} from "vue-i18n";
 import {EmailUnreadEnum} from "@/enums/email-enum.js";
 import { UseVirtualList } from '@vueuse/components'
-import { useScroll } from '@vueuse/core'
+import { useScroll, useEventListener } from '@vueuse/core'
 import {callWriter} from "@/utils/writer-utils.js";
-import {emailMoveFolder, emailSetTags} from "@/request/email.js";
-import {folderList as fetchFolderList, folderAdd as fetchFolderAdd} from "@/request/folder.js";
-import {tagList as fetchTagList, tagAdd as fetchTagAdd} from "@/request/tag.js";
 import {useFolderStore} from "@/store/folder.js";
 import {useTagStore} from "@/store/tag.js";
+import { createMailGroup } from '@/utils/mail-group.js';
 import {ElMessage, ElMessageBox} from "element-plus";
 
 const props = defineProps({
   getEmailList: Function,
+  grouped: Boolean,
   emailDelete: Function,
   emailRead: Function,
   starAdd: Function,
@@ -417,6 +383,9 @@ const scrollbarRef = ref(null)
 // iPad can report a Mac platform when requesting desktop websites.
 const isMacOS = /Mac/.test(navigator.platform) && navigator.maxTouchPoints <= 1
 let reqLock = false
+let requestVersion = 0
+let queuedRefresh = false
+let disposed = false
 let isMobile = ref(innerWidth < 1367)
 let skeletonRows = 0
 const timePaddingRight = ref('');
@@ -429,14 +398,12 @@ const MAX_SELECT_COUNT = 95;
 const checkedEmailCount = ref(0);
 const folderStore = useFolderStore();
 const tagStore = useTagStore();
-const showRightFolderDialog = ref(false);
-const showRightTagDialog = ref(false);
-const rightFolderList = ref([]);
-const rightTagList = ref([]);
-const showBatchFolderDialog = ref(false);
-const showBatchTagDialog = ref(false);
-const batchFolderList = ref([]);
-const batchTagList = ref([]);
+const showFolderDialog = ref(false);
+const showTagDialog = ref(false);
+const batchTagMode = ref('add');
+const groupBatch = ref(false);
+const groupIds = ref([]);
+const organizing = ref(false);
 const isSelectMax = computed(() => checkedEmailCount.value >= MAX_SELECT_COUNT);
 let timer = null
 const position = ref(
@@ -484,14 +451,14 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disposed = true
   clearInterval(timer)
 })
 
-getEmailList()
-
-window.onresize = () => {
+void getEmailList()
+useEventListener(window, 'resize', () => {
   isMobile.value = innerWidth < 1367
-}
+})
 
 function onScroll(e) {
   scrollTop = e.target.scrollTop;
@@ -535,7 +502,7 @@ watch(followLoading, (isFollowLoading) => {
     })
   } else {
     const index = expandList.findIndex(item => item.expand === 'loading')
-    expandList.splice(index, 1);
+    if (index >= 0) expandList.splice(index, 1);
   }
 });
 
@@ -547,7 +514,7 @@ watch(noLoading, (isNoLoading) => {
     })
   } else {
     const index = expandList.findIndex(item => item.expand === 'noMoreData')
-    expandList.splice(index, 1);
+    if (index >= 0) expandList.splice(index, 1);
   }
 })
 
@@ -593,22 +560,25 @@ watch(() => emailStore.addStarEmailId, () => {
   })
 })
 
-window.addEventListener('wheel', (event) => {
+useEventListener(window, 'wheel', () => {
   if (dropdownShow.value) {
-    dropdownRef.value.handleClose();
+    dropdownRef.value?.handleClose();
   }
 })
 
+async function openWriter(method, message) {
+  try {
+    const full = await emailStore.loadDetail(message.emailId, props.type === 'all-email')
+    if (full && !disposed) callWriter(uiStore, method, full)
+  } catch {}
+}
+
 function openReply(email) {
-  const fullEmail = emailStore.detailMap[email.emailId]
-  if (!fullEmail) return
-  callWriter(uiStore, 'openReply', fullEmail)
+  return openWriter('openReply', email)
 }
 
 function openForward(email) {
-  const fullEmail = emailStore.detailMap[email.emailId]
-  if (!fullEmail) return
-  callWriter(uiStore, 'openForward', fullEmail)
+  return openWriter('openForward', email)
 }
 
 function visibleChange(e) {
@@ -645,169 +615,58 @@ const handleContextmenu = (event, email) => {
   rightClickEmail.value.rightChecked = true
 }
 
-async function openRightFolderMenu() {
-  rightFolderList.value = await fetchFolderList()
-  showRightFolderDialog.value = true
+function openGroup(kind, batch) {
+  const ids = batch ? getSelectedMailsIds() : [rightClickEmail.value.emailId].filter(Boolean)
+  if (!ids.length) return
+  groupIds.value = ids
+  groupBatch.value = batch
+  batchTagMode.value = 'add'
+  if (kind === 'folder') showFolderDialog.value = true
+  else showTagDialog.value = true
 }
 
-async function openRightTagMenu() {
-  rightTagList.value = await fetchTagList()
-  showRightTagDialog.value = true
+function tagChecked(tagId) {
+  const message = emailList.find(item => item.emailId === groupIds.value[0])
+  return Boolean(message?.tagList?.some(tag => tag.tagId === tagId))
 }
 
-async function handleRightMoveFolder(f) {
+async function moveMessages(folderId) {
+  if (organizing.value) return
+  const ids = groupIds.value
+  organizing.value = true
   try {
-    await emailMoveFolder(String(rightClickEmail.value.emailId), f.folderId)
-    rightClickEmail.value.folderId = f.folderId
-    rightClickEmail.value.folderName = f.name
-    showRightFolderDialog.value = false
-    ElMessage.success(t('folderUpdated'))
-  } catch (e) { console.error(e) }
+    await emailStore.moveMessages(ids, folderId)
+    showFolderDialog.value = false
+    if (props.grouped) refreshList()
+    ElMessage.success(t(groupBatch.value ? 'batchMoveSuccess' : 'folderUpdated'))
+  } catch {} finally {
+    organizing.value = false
+  }
 }
 
-function isRightTagChecked(tagId) {
-  const list = rightClickEmail.value.tagList || []
-  return list.some(t => t.tagId === tagId)
-}
-
-async function handleRightToggleTag(tg) {
+async function changeTag(tag) {
+  if (organizing.value) return
+  const ids = groupIds.value
+  const batch = groupBatch.value
+  const mode = batch ? batchTagMode.value : tagChecked(tag.tagId) ? 'remove' : 'add'
+  organizing.value = true
   try {
-    let list = rightClickEmail.value.tagList || []
-    let ids = list.map(t => t.tagId)
-    const idx = ids.indexOf(tg.tagId)
-    if (idx >= 0) {
-      ids.splice(idx, 1)
-      rightClickEmail.value.tagList = list.filter(t => t.tagId !== tg.tagId)
-    } else {
-      ids.push(tg.tagId)
-      rightClickEmail.value.tagList = [...list, {tagId: tg.tagId, tagName: tg.name, tagColor: tg.color}]
+    await emailStore.changeTags(ids, [tag], mode)
+    if (props.grouped) {
+      showTagDialog.value = false
+      refreshList()
     }
-    await emailSetTags(rightClickEmail.value.emailId, ids)
-  } catch (e) { console.error(e) }
-}
-
-async function handleRightCreateFolder() {
-  try {
-    const {value} = await ElMessageBox.prompt(t('folderNamePlaceholder'), t('createFolder'), {
-      confirmButtonText: t('createFolder'),
-      cancelButtonText: t('cancel'),
-      inputPattern: /\S+/,
-      inputErrorMessage: t('folderNamePlaceholder')
-    })
-    const res = await fetchFolderAdd(value.trim(), '')
-    await folderStore.refreshFolders()
-    rightFolderList.value = await fetchFolderList()
-    ElMessage.success(t('folderCreated'))
-  } catch {}
-}
-
-async function handleRightCreateTag() {
-  try {
-    const {value} = await ElMessageBox.prompt(t('tagNamePlaceholder'), t('createTag'), {
-      confirmButtonText: t('createTag'),
-      cancelButtonText: t('cancel'),
-      inputPattern: /\S+/,
-      inputErrorMessage: t('tagNamePlaceholder')
-    })
-    await fetchTagAdd(value.trim(), '#409EFF')
-    await tagStore.refreshTags()
-    rightTagList.value = await fetchTagList()
-    ElMessage.success(t('tagCreated'))
-  } catch {}
-}
-
-// ---- Batch folder/tag operations ----
-async function openBatchFolderMenu() {
-  batchFolderList.value = await fetchFolderList()
-  showBatchFolderDialog.value = true
-}
-
-async function openBatchTagMenu() {
-  batchTagList.value = await fetchTagList()
-  showBatchTagDialog.value = true
-}
-
-async function handleBatchMoveFolder(f) {
-  const ids = getSelectedMailsIds()
-  if (ids.length === 0) return
-  try {
-    await emailMoveFolder(ids.join(','), f.folderId)
-    emailList.forEach(item => {
-      if (item.checked) {
-        item.folderId = f.folderId
-        item.folderName = f.name
-      }
-    })
-    showBatchFolderDialog.value = false
-    ElMessage.success(t('batchMoveSuccess'))
-  } catch (e) { console.error(e) }
-}
-
-const batchTagMode = ref('add')
-
-async function handleBatchToggleTag(tg) {
-  const ids = getSelectedMailsIds()
-  if (ids.length === 0) return
-  try {
-    if (batchTagMode.value === 'remove') {
-      for (const emailId of ids) {
-        const item = emailList.find(e => e.emailId === emailId)
-        if (!item) continue
-        let tagList = item.tagList || []
-        let tagIds = tagList.map(t => t.tagId)
-        if (tagIds.includes(tg.tagId)) {
-          tagIds = tagIds.filter(id => id !== tg.tagId)
-          item.tagList = tagList.filter(t => t.tagId !== tg.tagId)
-          await emailSetTags(emailId, tagIds)
-        }
-      }
-      ElMessage.success(t('batchRemoveTagSuccess'))
-    } else {
-      for (const emailId of ids) {
-        const item = emailList.find(e => e.emailId === emailId)
-        if (!item) continue
-        let tagList = item.tagList || []
-        let tagIds = tagList.map(t => t.tagId)
-        if (!tagIds.includes(tg.tagId)) {
-          tagIds.push(tg.tagId)
-          item.tagList = [...tagList, {tagId: tg.tagId, tagName: tg.name, tagColor: tg.color}]
-          await emailSetTags(emailId, tagIds)
-        }
-      }
-      ElMessage.success(t('batchTagSuccess'))
+    if (batch) {
+      showTagDialog.value = false
+      ElMessage.success(t(mode === 'remove' ? 'batchRemoveTagSuccess' : 'batchTagSuccess'))
     }
-    showBatchTagDialog.value = false
-  } catch (e) { console.error(e) }
+  } catch {} finally {
+    organizing.value = false
+  }
 }
 
-async function handleBatchCreateFolder() {
-  try {
-    const {value} = await ElMessageBox.prompt(t('folderNamePlaceholder'), t('createFolder'), {
-      confirmButtonText: t('createFolder'),
-      cancelButtonText: t('cancel'),
-      inputPattern: /\S+/,
-      inputErrorMessage: t('folderNamePlaceholder')
-    })
-    await fetchFolderAdd(value.trim(), '')
-    await folderStore.refreshFolders()
-    batchFolderList.value = await fetchFolderList()
-    ElMessage.success(t('folderCreated'))
-  } catch {}
-}
-
-async function handleBatchCreateTag() {
-  try {
-    const {value} = await ElMessageBox.prompt(t('tagNamePlaceholder'), t('createTag'), {
-      confirmButtonText: t('createTag'),
-      cancelButtonText: t('cancel'),
-      inputPattern: /\S+/,
-      inputErrorMessage: t('tagNamePlaceholder')
-    })
-    await fetchTagAdd(value.trim(), '#409EFF')
-    await tagStore.refreshTags()
-    batchTagList.value = await fetchTagList()
-    ElMessage.success(t('tagCreated'))
-  } catch {}
+function createGroup(kind) {
+  return createMailGroup(kind, t)
 }
 
 function updateHasScrollbar() {
@@ -872,13 +731,11 @@ function changeAccountShow() {
 
 const handleRead = () => {
   const emailIds = getSelectedMailsIds();
-  props.emailRead(emailIds);
-  localRead(emailIds);
+  props.emailRead?.(emailIds).then(() => localRead(emailIds)).catch(() => {});
 }
 
 function emailRead(emailId) {
-  props.emailRead([emailId])
-  localRead([emailId]);
+  props.emailRead?.([emailId]).then(() => localRead([emailId])).catch(() => {});
 }
 
 function localRead(emailIds) {
@@ -988,7 +845,7 @@ function addItem(email) {
     return false;
   }
 
-  email.formatCreateTime = fromNow(email.formatCreateTime);
+  email.formatCreateTime = fromNow(email.createTime);
 
   if (props.timeSort) {
     if (noLoading.value) {
@@ -1091,7 +948,15 @@ function jumpDetails(email) {
 
 function getEmailList(refresh = false) {
 
-  if (reqLock) return Promise.resolve(false);
+  if (disposed) return Promise.resolve(false)
+  if (reqLock) {
+    if (refresh) {
+      queuedRefresh = true
+      requestVersion++
+    }
+    return Promise.resolve(false)
+  }
+  const version = ++requestVersion
 
   let emailId = emailList.length > 0 ? emailList.at(-1).emailId : 0;
 
@@ -1124,6 +989,7 @@ function getEmailList(refresh = false) {
     if (duration < 300 && !emailId) {
         await sleep(300 - duration)
     }
+    if (disposed || requestVersion !== version) return false
     firstLoad.value = false
 
     let list = data.list.map(item => ({
@@ -1147,9 +1013,16 @@ function getEmailList(refresh = false) {
 
     total.value = data.total;
     return true;
+  }).catch(() => {
+    if (requestVersion === version) followLoading.value = false
+    return false
   }).finally(() => {
     loading.value = false
     reqLock = false
+    if (queuedRefresh && !disposed) {
+      queuedRefresh = false
+      void getEmailList(true)
+    }
   })
 }
 

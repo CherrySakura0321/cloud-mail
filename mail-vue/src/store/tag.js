@@ -4,15 +4,14 @@ import { tagList } from '@/request/tag.js'
 export const useTagStore = defineStore('tag', {
     state: () => ({
         tags: [],
-        currentTagId: null,
+        requestVersion: 0,
     }),
     actions: {
         async refreshTags() {
-            const res = await tagList()
-            this.tags = res || []
-        },
-        setCurrentTag(tagId) {
-            this.currentTagId = tagId
+            const version = ++this.requestVersion
+            const token = localStorage.getItem('token')
+            const tags = await tagList()
+            if (version === this.requestVersion && token === localStorage.getItem('token')) this.tags = tags ?? []
         },
     },
 })

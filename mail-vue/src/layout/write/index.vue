@@ -104,7 +104,7 @@
           </el-input-tag>
         </div>
         <el-input v-model="form.subject" :placeholder="t('subject')" size="large"  @focus="hideEmptyCcBcc" style="padding-bottom: 4px" />
-        <tinyEditor :def-value="defValue" ref="editor" @change="change" @focus="focusChange" />
+        <tinyEditor :def-value="form.content" ref="editor" @change="change" @focus="focusChange" @ready="focusEditor" />
         <div class="button-item">
           <div class="att-add" @click="chooseFile">
             <Icon icon="iconamoon:attachment-fill" width="24" height="24"/>
@@ -206,6 +206,7 @@ import dayjs from "dayjs";
 import {useI18n} from "vue-i18n";
 import router from "@/router/index.js";
 import {ElMessageBox} from "element-plus";
+import { emailTextFromHtml, emailTextToHtml, sanitizeEmailHtml } from '@/utils/email-html.js';
 
 const {t} = useI18n()
 const writerStore = useWriterStore();
@@ -219,7 +220,6 @@ const show = ref(false);
 const percent = ref(0)
 let percentMessage = null
 let sending = false
-const defValue = ref('')
 const contactsTabRef = ref({})
 const showContacts = ref(false)
 const contactTarget = ref('receive')
@@ -269,44 +269,20 @@ defineExpose({
   open,
   openReply,
   openForward,
-  openDraft,
-  editor,
-  setContentAfterInit
+  openDraft
 })
 
-function getEditor() {
-  return editor.value || null
-}
-
-function hasEditorMethod(method) {
-  return typeof getEditor()?.[method] === 'function'
-}
-
 function safeGetContent() {
-  if (!hasEditorMethod('getContent')) {
-    return ''
-  }
-  return getEditor().getContent()
+  return editor.value?.getContent?.() || form.content
 }
 
-function safeClearEditor() {
-  if (hasEditorMethod('clearEditor')) {
-    getEditor().clearEditor()
-  }
+function focusEditor() {
+  if (show.value) editor.value?.focus?.()
 }
 
-function focusEditorAfterReady() {
-  let attempts = 0
-  const tryFocus = () => {
-    if (hasEditorMethod('focus') && getEditor().focus() !== false) {
-      return
-    }
-    if (++attempts > 30) {
-      return
-    }
-    setTimeout(tryFocus, 100)
-  }
-  nextTick(tryFocus)
+function setDraftContent(content) {
+  form.content = content
+  form.text = emailTextFromHtml(content)
 }
 
 const contacts = computed(() => writerStore.sendRecipientRecord.map(item => ({email: item})))
@@ -495,13 +471,19 @@ function triggerWriteAiAction(action) {
   handleWriteAiAction(action)
 }
 
+function splitQuote(content) {
+  const template = document.createElement('template')
+  template.innerHTML = content
+  const quote = [...template.content.querySelectorAll('[data-mail-quote]')]
+  const original = quote.map(node => node.outerHTML).join('')
+  quote.forEach(node => node.remove())
+  return { draft: template.innerHTML, original }
+}
+
 function handleWriteAiAction(command) {
   aiAction.value = command
-  if (command === 'polish') {
-    aiContent.value = safeGetContent()
-  } else {
-    aiContent.value = ''
-  }
+  const { draft } = splitQuote(safeGetContent())
+  aiContent.value = command === 'polish' ? emailTextFromHtml(draft) : ''
   aiMetadata.value = {
     from: `${form.name} <${form.sendEmail}>`,
     to: form.receiveEmail.join(', ')
@@ -509,34 +491,15 @@ function handleWriteAiAction(command) {
   aiDialogVisible.value = true
 }
 
-function handleAiInsertToEditor(content) {
-  setContentAfterInit(content)
-}
-
-function setContentAfterInit(content, callback) {
-  const checkReady = () => {
-    const ed = editor.value
-    if (ed && typeof ed.getContent === 'function' && typeof ed.setContent === 'function') {
-      if (ed.setContent(content) === false) {
-        return false
-      }
-      if (typeof callback === 'function') {
-        callback()
-      }
-      return true
-    }
-    return false
-  }
-  if (!checkReady()) {
-    let attempts = 0
-    const interval = setInterval(() => {
-      if (checkReady()) {
-        clearInterval(interval)
-      }
-      if (++attempts > 30) {
-        clearInterval(interval)
-      }
-    }, 100)
+function handleAiInsertToEditor(text) {
+  if (!show.value) return
+  const html = emailTextToHtml(text)
+  if (aiAction.value === 'polish') {
+    const { original } = splitQuote(safeGetContent())
+    setDraftContent(`<div>${html}</div>${original}`)
+  } else if (!editor.value?.insertContent?.(html)) {
+    const { draft, original } = splitQuote(safeGetContent())
+    setDraftContent(`${draft}<div>${html}</div>${original}`)
   }
 }
 
@@ -718,7 +681,8 @@ function resetForm() {
   backReply.subject = ''
   backReply.receiveEmail = []
   backReply.sendType = ''
-  safeClearEditor()
+  form.text = ''
+  aiDialogVisible.value = false
 }
 
 function change(content, text) {
@@ -731,77 +695,43 @@ function focusChange() {
   hideEmptyCcBcc()
 }
 
-function openForward(email, insertContent) {
-  resetForm();
-
-  email.subject = email.subject || ''
-
-  form.subject = email.subject
-  form.sendType = 'forward'
-
-  defValue.value = ''
-
-  setTimeout(() => {
-    defValue.value = `
-      ${formatImage(email.content) || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${email.text}</pre>`}
-    `
-    open()
-
-    nextTick(() => {
-      if (insertContent !== undefined && insertContent !== null) {
-        setContentAfterInit(insertContent, updateBackReply)
-        return
-      }
-      setContentAfterInit(defValue.value, updateBackReply)
-    })
-
-  });
+function originalBody(message) {
+  return formatImage(sanitizeEmailHtml(message.content))
+    || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${emailTextToHtml(message.text)}</pre>`
 }
 
-function openReply(email, insertContent) {
+function openForward(message, generated) {
+  resetForm()
+  form.subject = message.subject ?? ''
+  form.sendType = 'forward'
+  const original = `<blockquote class="mceNonEditable" data-mail-quote="body">${originalBody(message)}</blockquote>`
+  setDraftContent(original)
+  updateBackReply()
+  if (generated) setDraftContent(`<div>${emailTextToHtml(generated)}</div>${original}`)
+  open()
+}
 
-  resetForm();
-
-  email.subject = email.subject || ''
-
-  form.receiveEmail.push(email.sendEmail)
-  form.subject = (
-      email.subject.startsWith('Re:') ||
-      email.subject.startsWith('Re：') ||
-      email.subject.startsWith('回复：') ||
-      email.subject.startsWith('回复:')) ? email.subject : 'Re: ' + email.subject
+function openReply(message, generated) {
+  resetForm()
+  const subject = message.subject ?? ''
+  form.receiveEmail = [message.sendEmail].filter(Boolean)
+  form.subject = /^(?:re[:：]|回复[:：])/i.test(subject) ? subject : 'Re: ' + subject
   form.sendType = 'reply'
-  form.emailId = email.emailId
+  form.emailId = message.emailId
 
-  defValue.value = ''
-
-  setTimeout(() => {
-    defValue.value = `
-    <div></div>
-    <div>
-    <br>
-        ${formatDetailDate(email.createTime)} ${email.name} &lt${email.sendEmail}&gt ${t('wrote')}:
-    </div>
-    <blockquote class="mceNonEditable" style="margin: 0 0 0 0.8ex;border-left: 1px solid rgb(204,204,204);padding-left: 1ex;">
-      <articl>
-          ${formatImage(email.content) || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${email.text}</pre>`}
-      </article>
+  const attribution = emailTextToHtml(`${formatDetailDate(message.createTime)} ${message.name ?? ''} <${message.sendEmail ?? ''}> ${t('wrote')}:`)
+  const original = `<div class="mceNonEditable" data-mail-quote="header"><br>${attribution}</div>
+    <blockquote class="mceNonEditable" data-mail-quote="body" style="margin: 0 0 0 0.8ex;border-left: 1px solid rgb(204,204,204);padding-left: 1ex;">
+      ${originalBody(message)}
     </blockquote>`
-    open()
-
-    nextTick(() => {
-      if (insertContent !== undefined && insertContent !== null) {
-        setContentAfterInit(insertContent, updateBackReply)
-        return
-      }
-      setContentAfterInit(defValue.value, updateBackReply)
-    })
-  })
-
+  setDraftContent(`<div></div>${original}`)
+  updateBackReply()
+  if (generated) setDraftContent(`<div>${emailTextToHtml(generated)}</div>${original}`)
+  open()
 }
 
 function updateBackReply() {
-  backReply.content = safeGetContent()
+  backReply.content = form.content
   backReply.subject = form.subject
   backReply.receiveEmail = [...form.receiveEmail]
   backReply.sendType = form.sendType
@@ -814,17 +744,13 @@ function formatImage(content) {
 }
 
 function open() {
-  if (!accountStore.currentAccount.email) {
-    form.sendEmail = userStore.user.email;
-    form.accountId = userStore.user.account.accountId;
-    form.name = userStore.user.name;
-  } else {
-    form.sendEmail = accountStore.currentAccount.email;
-    form.accountId = accountStore.currentAccount.accountId;
-    form.name = accountStore.currentAccount.name;
-  }
-  show.value = true;
-  focusEditorAfterReady()
+  const account = accountStore.currentAccount.email ? accountStore.currentAccount : userStore.user.account
+  if (!account?.accountId) return
+  form.sendEmail = account.email
+  form.accountId = account.accountId
+  form.name = account.name
+  show.value = true
+  nextTick(focusEditor)
 }
 
 function openDraft(draft) {
@@ -836,14 +762,12 @@ function openDraft(draft) {
   }
   showCc.value = form.ccEmail.length > 0
   showBcc.value = form.bccEmail.length > 0
-  defValue.value = ''
-  setTimeout(() => defValue.value = form.content)
-  show.value = true;
-  focusEditorAfterReady()
+  show.value = true
+  nextTick(focusEditor)
 }
 
 const handleKeyDown = (event) => {
-  if (event.key === 'Escape') {
+  if (event.key === 'Escape' && show.value && !aiDialogVisible.value) {
     close()
   }
 };
@@ -857,7 +781,7 @@ onUnmounted(() => {
 });
 
 function close() {
-
+  if (!show.value) return
   closeOpenSuggest();
 
   if (!form.content) {
@@ -879,14 +803,14 @@ function close() {
 
   if (backReply.sendType === 'reply' || backReply.sendType === 'forward') {
     let subjectFlag = form.subject === backReply.subject
-    let contentFlag = safeGetContent() === backReply.content
+    let contentFlag = form.content === backReply.content
     let receiveFlag = form.receiveEmail.length === 1 && form.receiveEmail[0] === backReply.receiveEmail[0]
     if (backReply.sendType === 'forward' && form.receiveEmail.length === 0) {
       receiveFlag = true;
     }
     if (subjectFlag && contentFlag && receiveFlag) {
-      resetForm();
-      close()
+      show.value = false
+      resetForm()
       return;
     }
   }

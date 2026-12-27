@@ -201,27 +201,23 @@ function rightSearch(type, value) {
 }
 
 function jumpContent(email) {
-  emailStore.contentData.email = emailStore.toContentEmail(email)
-  emailStore.contentData.delType = 'physics'
-  emailStore.contentData.showStar = false
-  emailStore.contentData.showReply = false
-  router.push({name: 'content', params: {mailbox: 'all-mail'}})
+  router.push({name: 'content', params: {mailbox: 'all-mail', emailId: email.emailId}})
 }
 
 
 function getEmailList(emailId, size) {
   const search = allEmailStore.searchParams
-  return emailStore.fetchList(full => allEmailList({
+  return allEmailList({
     emailId,
     size,
-    full,
     ...params,
+    full: 0,
     type: search.status || params.type || 'all',
     text: search.text,
     searchType: search.type,
     startDate: search.startDate,
     endDate: search.endDate,
-  }))
+  })
 }
 
 // 短时间多条推送合并成一次补拉。
@@ -265,7 +261,6 @@ async function pullLatest() {
       return
     }
 
-    emailStore.applyFullList(list)
 
     for (let email of list) {
       sysEmailScroll.value.addItem(email)

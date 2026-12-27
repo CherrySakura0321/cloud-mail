@@ -1,12 +1,13 @@
 <template>
     <el-scrollbar style="height: 100%;">
-        <div class="analysis-container">
+        <div class="analysis-container" ref="panel">
             <el-tabs v-model="activeTab" class="analysis-tabs">
-                <el-tab-pane v-if="hasPerm('analysis:query')" :label="$t('globalOverview')" name="overview">
+                <el-tab-pane v-if="canOverview" :label="$t('globalOverview')" name="overview">
                     <div v-if="overviewLoading" class="analysis-loading">
                         <loading />
                     </div>
-                    <div v-else class="analysis" :key="'o' + boxKey">
+                    <el-alert v-else-if="overviewError" :title="overviewError" type="error" :closable="false" />
+                    <div v-else class="analysis">
                         <div class="number">
                             <div class="number-item">
                                 <div class="top">
@@ -116,13 +117,14 @@
                     <div v-if="reportLoading" class="analysis-loading">
                         <loading />
                     </div>
-                    <div v-else class="report" :key="'r' + boxKey">
+                    <div v-else class="report">
+                        <el-alert v-if="reportError" :title="reportError" type="error" :closable="false" />
                         <div class="controls">
                             <div class="controls-left">
                                 <el-date-picker v-model="selectedMonth" type="month" :placeholder="$t('selectMonth')"
                                     format="YYYY-MM" value-format="YYYY-MM" @change="onMonthChange" :clearable="false"
                                     style="width: 160px;" />
-                                <el-switch v-if="hasPerm('analysis:query')" v-model="isAdmin"
+                                <el-switch v-if="canOverview" v-model="isAdmin"
                                     :active-text="$t('fullSiteAnalysis')" @change="onScopeChange"
                                     style="margin-left: 12px;" />
                             </div>
@@ -131,7 +133,7 @@
                                     <Icon icon="ep:refresh" width="14" height="14" style="margin-right: 4px;" />{{
                                     $t('refreshReport') }}
                                 </el-button>
-                                <el-button type="primary" @click="onAiAnalysis" :loading="aiGenerating">
+                                <el-button v-if="canAi" :disabled="!reportData.period.year || !!reportError" type="primary" @click="onAiAnalysis" :loading="aiGenerating">
                                     <Icon icon="ep:magic-stick" width="14" height="14" style="margin-right: 4px;" />{{
                                     $t('aiAnalysis') }}
                                 </el-button>
@@ -221,16 +223,17 @@
                                     <Icon icon="fluent:sparkle-20-filled" width="20" height="20"
                                         style="color: var(--el-color-primary);" /><span>AI {{ $t('report') }}</span>
                                 </div>
-                                <el-button text @click="showAiReport = false">
+                                <el-button text @click="closeAiReport">
                                     <Icon icon="ep:close" width="16" height="16" />
                                 </el-button>
                             </div>
                             <div class="ai-report-content" ref="aiReportContent">
-                                <div v-if="aiGenerating" class="ai-loading">
+                                <div v-if="aiGenerating && !aiResult" class="ai-loading">
                                     <Icon icon="ep:loading" width="18" height="18" class="spin-icon" /><span>{{
                                         $t('generatingAnalysis') }}</span>
                                 </div>
-                                <div v-else class="ai-text" v-html="renderMarkdown(aiResult)"></div>
+                                <div v-if="aiResult" class="ai-text" v-html="renderMarkdown(aiResult)"></div>
+                                <el-alert v-if="aiError" :title="aiError" type="error" :closable="false" />
                             </div>
                         </div>
                         <div class="account-section"
@@ -252,31 +255,38 @@
 
 <script setup>
 import { Icon } from "@iconify/vue";
-import { useTransition } from "@vueuse/core";
-import {defineOptions, onActivated, onDeactivated, onMounted, nextTick, reactive, ref, watch, computed} from "vue";
+import { useResizeObserver, useTransition } from "@vueuse/core";
+import {defineOptions, onActivated, onDeactivated, onBeforeUnmount, nextTick, reactive, ref, watch, computed} from "vue";
 import echarts from "@/echarts/index.js";
 import dayjs from "dayjs";
 import { analysisEcharts } from "@/request/analysis.js";
 import { getReportData, refreshReport } from "@/request/report.js";
 import { aiChat } from "@/request/ai.js";
 import { useUiStore } from "@/store/ui.js";
-import { debounce } from "lodash-es";
 import loading from "@/components/loading/index.vue";
-import { useRoute } from "vue-router";
 import { useI18n } from 'vue-i18n';
 import { hasPerm } from "@/perm/perm.js";
 
 defineOptions({ name: 'analysis' })
 
 const { t } = useI18n();
-const route = useRoute();
 const uiStore = useUiStore();
-const hasAnalysisPerm = hasPerm('analysis:query');
-
-const activeTab = ref(hasAnalysisPerm ? 'overview' : 'report');
+const canOverview = computed(() => hasPerm('analysis:query'))
+const canAi = computed(() => hasPerm('ai:use'))
+const activeTab = ref(canOverview.value ? 'overview' : 'report')
+const panel = ref(null)
+const overviewError = ref('')
+const reportError = ref('')
+const aiError = ref('')
+let aiRequest
+let overviewRequest
+let reportRequest
+let reportKey = ''
+let active = false
+let loadedOverview = false
 
 // ========== 全局概览 ==========
-const overviewLoading = ref(hasAnalysisPerm);
+const overviewLoading = ref(canOverview.value);
 const receiveTotal = ref(0), sendTotal = ref(0), accountTotal = ref(0), userTotal = ref(0);
 const numberCount = reactive({ normalReceiveTotal: 0, normalSendTotal: 0, normalAccountTotal: 0, normalUserTotal: 0, delReceiveTotal: 0, delSendTotal: 0, delAccountTotal: 0, delUserTotal: 0 });
 const receiveData = useTransition(receiveTotal, { duration: 1500 });
@@ -303,8 +313,6 @@ const rTotalData = useTransition(rTotalEmails, { duration: 1500 });
 let trendChart = null, contactsChart = null, hourlyChart = null, statusChart = null;
 
 // ========== 公共 ==========
-const boxKey = ref(0);
-let first = true, leaveWidth = 0, pageDark = uiStore.dark;
 const topic = computed(() => ({
     color: uiStore.dark ? '#E5EAF3' : '#303133', background: uiStore.dark ? '#141414' : '#FFFFFF',
     borderColor: uiStore.dark ? '#141414' : '#FFFFFF', scaleLineColor: uiStore.dark ? '#636466' : '#CDD0D6',
@@ -316,58 +324,119 @@ const topic = computed(() => ({
 function getTimeZone() { return Intl.DateTimeFormat().resolvedOptions().timeZone; }
 function parseMonth() { const p = selectedMonth.value.split('-'); return { year: parseInt(p[0]), month: parseInt(p[1]) }; }
 
-// ========== 加载全局概览 ==========
-function loadOverview() {
-    if (!hasAnalysisPerm) return;
-    analysisEcharts(getTimeZone()).then(data => {
-        receiveTotal.value = data.numberCount.receiveTotal; sendTotal.value = data.numberCount.sendTotal;
-        accountTotal.value = data.numberCount.accountTotal; userTotal.value = data.numberCount.userTotal;
-        Object.assign(numberCount, data.numberCount);
-        senderData.value = data.receiveRatio.nameRatio.map(i => ({ name: i.name || ' ', value: i.total }));
-        userLineData.xdata = data.userDayCount.map(i => dayjs(i.date).format("M.D"));
-        userLineData.sdata = data.userDayCount.map(i => i.total);
-        emailColumnData.daysData = data.emailDayCount.receiveDayCount.map(i => dayjs(i.date).format("M.D"));
-        emailColumnData.receiveData = data.emailDayCount.receiveDayCount.map(i => i.total);
-        emailColumnData.sendData = data.emailDayCount.sendDayCount.map(i => i.total);
-        daySendTotal = data.daySendTotal;
-        overviewLoading.value = false;
-        initOverviewCharts(); first = false;
-    });
+async function loadOverview() {
+    if (!canOverview.value || loadedOverview || overviewRequest) return
+    overviewLoading.value = true
+    overviewError.value = ''
+    const controller = new AbortController()
+    overviewRequest = controller
+    try {
+        const data = await analysisEcharts(getTimeZone(), controller.signal)
+        if (controller.signal.aborted) return
+        receiveTotal.value = data.numberCount.receiveTotal
+        sendTotal.value = data.numberCount.sendTotal
+        accountTotal.value = data.numberCount.accountTotal
+        userTotal.value = data.numberCount.userTotal
+        Object.assign(numberCount, data.numberCount)
+        senderData.value = data.receiveRatio.nameRatio.map(item => ({ name: item.name || ' ', value: item.total }))
+        userLineData.xdata = data.userDayCount.map(item => dayjs(item.date).format('M.D'))
+        userLineData.sdata = data.userDayCount.map(item => item.total)
+        emailColumnData.daysData = data.emailDayCount.receiveDayCount.map(item => dayjs(item.date).format('M.D'))
+        emailColumnData.receiveData = data.emailDayCount.receiveDayCount.map(item => item.total)
+        emailColumnData.sendData = data.emailDayCount.sendDayCount.map(item => item.total)
+        daySendTotal = data.daySendTotal
+        loadedOverview = true
+    } catch (error) {
+        if (!controller.signal.aborted) overviewError.value = error.message || t('reqFailErrorMsg')
+    } finally {
+        if (overviewRequest === controller) {
+            overviewRequest = null
+            overviewLoading.value = false
+            drawCharts()
+        }
+    }
 }
 
-// ========== 加载邮件报告 ==========
-async function loadReport() {
-    const { year, month } = parseMonth();
+async function loadReport(refresh = false) {
+    if (!selectedMonth.value) return
+    const scope = isAdmin.value && canOverview.value ? 'admin' : 'user'
+    const zone = getTimeZone()
+    const key = [selectedMonth.value, scope, zone].join('/')
+    if (!refresh && (reportKey === key || reportRequest?.key === key)) return
+    reportRequest?.controller.abort()
+    closeAiReport()
+    reportError.value = ''
+    reportLoading.value = !refresh
+    refreshing.value = refresh
+    const { year, month } = parseMonth()
+    const controller = new AbortController()
+    const request = { key, controller }
+    reportRequest = request
     try {
-        const data = await getReportData(year, month, getTimeZone(), isAdmin.value ? 'admin' : 'user');
-        Object.assign(reportData, data);
-        rReceiveTotal.value = data.stats.received; rSendTotal.value = data.stats.sent;
-        rUnreadTotal.value = data.stats.unread; rTotalEmails.value = data.stats.total;
-        reportLoading.value = false;
-        initReportCharts();
-    } catch (e) { reportLoading.value = false; }
+        const load = refresh ? refreshReport : getReportData
+        const data = await load(year, month, zone, scope, controller.signal)
+        if (reportRequest !== request) return
+        Object.assign(reportData, data)
+        rReceiveTotal.value = data.stats.received
+        rSendTotal.value = data.stats.sent
+        rUnreadTotal.value = data.stats.unread
+        rTotalEmails.value = data.stats.total
+        reportKey = key
+    } catch (error) {
+        if (reportRequest === request && !controller.signal.aborted) {
+            reportError.value = error.message || t('reqFailErrorMsg')
+            if (!refresh) {
+                Object.assign(reportData, { period: {}, dayTrend: [], topSenders: [], topRecipients: [],
+                    hourlyHeatmap: [], statusBreakdown: {}, accountBreakdown: [] })
+                rReceiveTotal.value = rSendTotal.value = rUnreadTotal.value = rTotalEmails.value = 0
+                reportKey = ''
+            }
+        }
+    } finally {
+        if (reportRequest === request) {
+            reportRequest = null
+            reportLoading.value = false
+            refreshing.value = false
+            drawCharts()
+        }
+    }
 }
-function onMonthChange() { reportLoading.value = true; loadReport(); }
-function onScopeChange() { reportLoading.value = true; loadReport(); }
-async function onRefresh() {
-    refreshing.value = true;
-    const { year, month } = parseMonth();
-    try {
-        const data = await refreshReport(year, month, getTimeZone(), isAdmin.value ? 'admin' : 'user');
-        Object.assign(reportData, data);
-        rReceiveTotal.value = data.stats.received; rSendTotal.value = data.stats.sent;
-        rUnreadTotal.value = data.stats.unread; rTotalEmails.value = data.stats.total;
-        initReportCharts();
-    } finally { refreshing.value = false; }
+
+function onMonthChange() { void loadReport() }
+function onScopeChange() { void loadReport() }
+function onRefresh() { void loadReport(true) }
+
+function closeAiReport() {
+    aiRequest?.abort()
+    aiRequest = null
+    showAiReport.value = false
+    aiGenerating.value = false
+    aiResult.value = ''
+    aiError.value = ''
 }
+
 function onAiAnalysis() {
-    showAiReport.value = true; aiResult.value = ''; aiGenerating.value = true;
-    aiChat({ action: 'report', content: JSON.stringify({ period: reportData.period, stats: reportData.stats, dayTrend: reportData.dayTrend, topSenders: reportData.topSenders, topRecipients: reportData.topRecipients, hourlyHeatmap: reportData.hourlyHeatmap, statusBreakdown: reportData.statusBreakdown }, null, 2), language: '中文' }, {
-        onMessage: (text) => { aiResult.value += text; if (aiReportContent.value) aiReportContent.value.scrollTop = aiReportContent.value.scrollHeight; },
-        onDone: () => { aiGenerating.value = false; },
-        onError: () => { aiGenerating.value = false; }
-    });
+    if (!canAi.value || !reportData.period.year || reportError.value) return
+    closeAiReport()
+    showAiReport.value = true
+    aiGenerating.value = true
+    // Only share counts with the configured AI provider.
+    const { period, stats, dayTrend, hourlyHeatmap, statusBreakdown } = reportData
+    aiRequest = aiChat({
+        action: 'report', content: JSON.stringify({ period, stats, dayTrend, hourlyHeatmap, statusBreakdown }),
+        language: t('aiLanguage')
+    }, {
+        onMessage: text => {
+            aiResult.value += text
+            nextTick(() => {
+                if (aiReportContent.value) aiReportContent.value.scrollTop = aiReportContent.value.scrollHeight
+            })
+        },
+        onDone: () => { aiGenerating.value = false; aiRequest = null },
+        onError: error => { aiGenerating.value = false; aiError.value = error; aiRequest = null }
+    })
 }
+
 function renderMarkdown(text) {
     if (!text) return '';
     return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -375,50 +444,86 @@ function renderMarkdown(text) {
         .replace(/^- (.+)$/gm, '<li>$1</li>').replace(/^(\d+)\. (.+)$/gm, '<li>$2</li>').replace(/\n\n/g, '<br/><br/>').replace(/\n/g, '<br/>');
 }
 
-// ========== 生命周期 ==========
-onMounted(() => { loadOverview(); loadReport(); });
-const widthChange = debounce(rebuildAll, 500, { leading: false, trailing: true });
-watch(() => uiStore.asideShow, () => { if (window.innerWidth > 1024) widthChange(); });
+function charts() {
+    return [senderPie, increaseLine, emailColumn, sendGauge, trendChart, contactsChart, hourlyChart, statusChart]
+}
+
+function disposeCharts() {
+    for (const chart of charts()) chart?.dispose()
+    senderPie = increaseLine = emailColumn = sendGauge = trendChart = contactsChart = hourlyChart = statusChart = null
+}
+
+async function drawCharts() {
+    await nextTick()
+    if (!active || !panel.value) return
+    if (activeTab.value === 'overview' && loadedOverview) {
+        createSenderPie()
+        createIncreaseLine()
+        createEmailColumnChart()
+        createSendGauge()
+    } else if (activeTab.value === 'report' && reportKey && !reportError.value) {
+        createTrendChart()
+        createContactsChart()
+        createHourlyChart()
+        createStatusPie()
+    }
+}
+
+function selectTab() {
+    disposeCharts()
+    if (activeTab.value === 'overview') void loadOverview()
+    else void loadReport()
+    void drawCharts()
+}
+
+watch(activeTab, () => {
+    closeAiReport()
+    if (active) selectTab()
+})
+watch(canOverview, allowed => {
+    if (!allowed) {
+        isAdmin.value = false
+        activeTab.value = 'report'
+        if (active) void loadReport()
+    }
+})
+watch(() => uiStore.dark, drawCharts)
+useResizeObserver(panel, () => {
+    if (active) for (const chart of charts()) chart?.resize()
+})
+
 onActivated(() => {
-    if (first) return;
-    if (window.innerWidth !== leaveWidth && leaveWidth !== 0) widthChange();
-    else if (pageDark !== uiStore.dark) { pageDark = uiStore.dark; rebuildAll(); }
-});
-onDeactivated(() => { leaveWidth = window.innerWidth; });
-window.onresize = () => widthChange();
-watch(() => uiStore.dark, () => { if (route.name !== 'analysis') return; pageDark = uiStore.dark; rebuildAll(); });
-watch(activeTab, (tab) => { boxKey.value++; nextTick(() => { if (tab === 'overview') initOverviewCharts(); else initReportCharts(); }); });
+    active = true
+    selectTab()
+})
+function deactivate() {
+    active = false
+    overviewRequest?.abort()
+    reportRequest?.controller.abort()
+    overviewRequest = null
+    reportRequest = null
+    closeAiReport()
+    disposeCharts()
+}
+onDeactivated(deactivate)
+onBeforeUnmount(deactivate)
 
-function rebuildAll() {
-    if (route.name !== 'analysis') return;
-    boxKey.value++;
-    nextTick(() => { if (activeTab.value === 'overview') initOverviewCharts(); else initReportCharts(); });
-}
-function initOverviewCharts() {
-    if (!hasAnalysisPerm) return;
-    nextTick(() => { createSenderPie(); createIncreaseLine(); createEmailColumnChart(); createSendGauge(); });
-}
-function initReportCharts() {
-    nextTick(() => { createTrendChart(); createContactsChart(); createHourlyChart(); createStatusPie(); });
-}
-
-let senderPieLeft = window.innerWidth < 500 ? `${window.innerWidth - 110}` : '72%';
 const measureCtx = document.createElement('canvas').getContext('2d'); measureCtx.font = '12px sans-serif';
 function truncateTextByWidth(text, max = 140) { let w = measureCtx.measureText(text).width; if (w <= max) return text; let r = ''; for (let i = 0; i < text.length; i++) { r += text[i]; if (measureCtx.measureText(r + '…').width > max) return r.slice(0, -1) + '…'; } return text; }
 
 // ========== 全局概览图表 ==========
 function createSenderPie() {
-    if (senderPie) senderPie.dispose(); const el = document.querySelector(".sender-pie"); if (!el) return; senderPie = echarts.init(el);
+    if (senderPie) senderPie.dispose(); const el = panel.value?.querySelector(".sender-pie"); if (!el) return; senderPie = echarts.init(el);
     senderPie.setOption({
-        tooltip: { trigger: 'item', textStyle: { color: topic.value.color }, backgroundColor: topic.value.background, formatter: p => `${p.marker} ${p.name}： ${p.value} (${p.percent}%)` },
+        tooltip: { renderMode: 'richText', trigger: 'item', textStyle: { color: topic.value.color }, backgroundColor: topic.value.background, formatter: p => `${p.marker} ${p.name}： ${p.value} (${p.percent}%)` },
         legend: { type: 'scroll', orient: 'vertical', left: '10', top: '20', textStyle: { color: topic.value.color }, formatter: name => truncateTextByWidth(name) },
-        series: [{ data: senderData.value, type: 'pie', radius: ['40%', '65%'], center: [senderPieLeft, '45%'], avoidLabelOverlap: false, itemStyle: { borderRadius: 4, borderColor: topic.value.borderColor, borderWidth: 2 }, label: { show: false }, emphasis: { label: { show: false, fontSize: 40, fontWeight: 'bold' } }, labelLine: { show: true }, color: ['#3CB2FF', '#13DEB9', '#FBBF24', '#FF7F50', '#BAE6FD', '#C084FC'] }]
+        series: [{ data: senderData.value, type: 'pie', radius: ['40%', '65%'], center: ['72%', '45%'], avoidLabelOverlap: false, itemStyle: { borderRadius: 4, borderColor: topic.value.borderColor, borderWidth: 2 }, label: { show: false }, emphasis: { label: { show: false, fontSize: 40, fontWeight: 'bold' } }, labelLine: { show: true }, color: ['#3CB2FF', '#13DEB9', '#FBBF24', '#FF7F50', '#BAE6FD', '#C084FC'] }]
     });
 }
 function createIncreaseLine() {
-    if (increaseLine) increaseLine.dispose(); const el = document.querySelector(".increase-line"); if (!el) return; increaseLine = echarts.init(el);
+    if (increaseLine) increaseLine.dispose(); const el = panel.value?.querySelector(".increase-line"); if (!el) return; increaseLine = echarts.init(el);
     increaseLine.setOption({
-        tooltip: { trigger: 'axis', axisPointer: { type: 'cross', crossStyle: { color: topic.value.crossColor }, lineStyle: { color: topic.value.crossColor }, axis: 'x' }, formatter: params => { let r = ''; params.forEach(i => { r = `${i.marker} ${t('growthTotalUsers')} ${i.value}`; }); return r; }, backgroundColor: topic.value.background, borderColor: topic.value.splitLineColor, borderWidth: 1, padding: 10, textStyle: { color: topic.value.color } },
+        tooltip: { renderMode: 'richText', trigger: 'axis', axisPointer: { type: 'cross', crossStyle: { color: topic.value.crossColor }, lineStyle: { color: topic.value.crossColor }, axis: 'x' }, formatter: params => { let r = ''; params.forEach(i => { r = `${i.marker} ${t('growthTotalUsers')} ${i.value}`; }); return r; }, backgroundColor: topic.value.background, borderColor: topic.value.splitLineColor, borderWidth: 1, padding: 10, textStyle: { color: topic.value.color } },
         grid: { top: '8%', right: '20', left: '35', bottom: '35' },
         xAxis: { type: 'category', data: userLineData.xdata, boundaryGap: false, axisTick: { show: false }, axisPointer: { label: { show: false } }, axisLine: { lineStyle: { color: topic.value.axisColor, width: 1, type: 'solid' } }, axisLabel: { formatter: (v, i) => i === 0 ? '      ' + v : i === userLineData.xdata.length - 1 ? v + '   ' : v } },
         yAxis: { type: 'value', axisLabel: { margin: 5 }, boundaryGap: [0, 0.1], max: p => p.max < 8 ? 10 : undefined, axisLine: { show: true, lineStyle: { color: topic.value.axisColor, width: 1 } }, axisPointer: { label: { show: true, formatter: e => Math.round(e.value) } }, splitLine: { show: true, lineStyle: { type: 'dashed', color: topic.value.scaleLineColor } } },
@@ -428,7 +533,7 @@ function createIncreaseLine() {
     increaseLine.setOption({ grid: { left } });
 }
 function createEmailColumnChart() {
-    if (emailColumn) emailColumn.dispose(); const el = document.querySelector(".email-column"); if (!el) return; emailColumn = echarts.init(el);
+    if (emailColumn) emailColumn.dispose(); const el = panel.value?.querySelector(".email-column"); if (!el) return; emailColumn = echarts.init(el);
     emailColumn.setOption({
         tooltip: { textStyle: { color: topic.value.color }, backgroundColor: topic.value.background, formatter: p => `${p.marker} ${p.seriesName}: ${p.value}` },
         legend: { data: [t('emailReceived'), t('emailSent')], top: '0', textStyle: { color: topic.value.color } }, grid: { left: '18', right: '18', bottom: '15', top: '50', containLabel: true },
@@ -438,7 +543,7 @@ function createEmailColumnChart() {
     });
 }
 function createSendGauge() {
-    if (sendGauge) sendGauge.dispose(); const el = document.querySelector(".send-count"); if (!el) return; sendGauge = echarts.init(el);
+    if (sendGauge) sendGauge.dispose(); const el = panel.value?.querySelector(".send-count"); if (!el) return; sendGauge = echarts.init(el);
     sendGauge.setOption({
         tooltip: { textStyle: { color: topic.value.color }, backgroundColor: topic.value.background },
         series: [{ name: t('sentToday'), type: 'gauge', max: 100, progress: { show: true, roundCap: true, itemStyle: { color: '#3CB2FF' } }, pointer: { itemStyle: { color: '#3CB2FF' } }, axisLabel: { color: topic.value.gaugeSplitLine }, axisLine: { roundCap: true, lineStyle: { color: [[1, topic.value.containerBackground]] } }, splitLine: { lineStyle: { color: topic.value.gaugeSplitLine } }, axisTick: { lineStyle: { color: topic.value.axisColor } }, detail: { valueAnimation: true, formatter: '{value}', color: topic.value.color }, data: [{ value: daySendTotal, name: t('total'), title: { color: topic.value.color } }] }], color: ['#3CB2FF']
@@ -447,9 +552,9 @@ function createSendGauge() {
 
 // ========== 邮件报告图表 ==========
 function createTrendChart() {
-    if (trendChart) trendChart.dispose(); const el = document.querySelector('.trend-line'); if (!el) return; trendChart = echarts.init(el);
+    if (trendChart) trendChart.dispose(); const el = panel.value?.querySelector('.trend-line'); if (!el) return; trendChart = echarts.init(el);
     trendChart.setOption({
-        tooltip: { trigger: 'axis', backgroundColor: topic.value.background, textStyle: { color: topic.value.color }, axisPointer: { type: 'cross', crossStyle: { color: topic.value.crossColor } } }, legend: { data: [t('emailReceived'), t('emailSent')], top: '0', textStyle: { color: topic.value.color } }, grid: { top: '40', right: '20', left: '45', bottom: '30' },
+        tooltip: { renderMode: 'richText', trigger: 'axis', backgroundColor: topic.value.background, textStyle: { color: topic.value.color }, axisPointer: { type: 'cross', crossStyle: { color: topic.value.crossColor } } }, legend: { data: [t('emailReceived'), t('emailSent')], top: '0', textStyle: { color: topic.value.color } }, grid: { top: '40', right: '20', left: '45', bottom: '30' },
         xAxis: { type: 'category', data: reportData.dayTrend.map(d => dayjs(d.date).format('M.D')), boundaryGap: false, axisTick: { show: false }, axisLine: { lineStyle: { color: topic.value.axisColor } } },
         yAxis: { type: 'value', boundaryGap: [0, 0.1], axisLine: { show: true, lineStyle: { color: topic.value.axisColor } }, splitLine: { lineStyle: { type: 'dashed', color: topic.value.scaleLineColor } } },
         series: [{ name: t('emailReceived'), type: 'line', smooth: 0.2, symbol: 'none', lineStyle: { color: '#3CB2FF', width: 2.5 }, areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: 'rgba(60,178,255,0.3)' }, { offset: 1, color: 'rgba(60,178,255,0.03)' }]) }, data: reportData.dayTrend.map(d => d.received) },
@@ -457,31 +562,31 @@ function createTrendChart() {
     });
 }
 function createContactsChart() {
-    if (contactsChart) contactsChart.dispose(); const el = document.querySelector('.top-contacts-bar'); if (!el) return; contactsChart = echarts.init(el);
+    if (contactsChart) contactsChart.dispose(); const el = panel.value?.querySelector('.top-contacts-bar'); if (!el) return; contactsChart = echarts.init(el);
     const data = reportData.topSenders.slice(0, 10).reverse();
     contactsChart.setOption({
-        tooltip: { trigger: 'axis', backgroundColor: topic.value.background, textStyle: { color: topic.value.color }, axisPointer: { type: 'shadow' } }, grid: { top: '10', right: '30', left: '120', bottom: '20' },
+        tooltip: { renderMode: 'richText', trigger: 'axis', backgroundColor: topic.value.background, textStyle: { color: topic.value.color }, axisPointer: { type: 'shadow' } }, grid: { top: '10', right: '30', left: '120', bottom: '20' },
         xAxis: { type: 'value', splitLine: { lineStyle: { color: topic.value.scaleLineColor } }, axisLine: { lineStyle: { color: topic.value.axisColor } } },
         yAxis: { type: 'category', data: data.map(d => d.name || d.email), axisLine: { lineStyle: { color: topic.value.axisColor } }, axisTick: { show: false }, axisLabel: { width: 100, overflow: 'truncate', fontSize: 12, color: topic.value.color } },
         series: [{ type: 'bar', data: data.map(d => d.count), barMaxWidth: 20, itemStyle: { color: new echarts.graphic.LinearGradient(0, 0, 1, 0, [{ offset: 0, color: '#3CB2FF' }, { offset: 1, color: '#13DEB9' }]), borderRadius: [0, 4, 4, 0] } }]
     });
 }
 function createHourlyChart() {
-    if (hourlyChart) hourlyChart.dispose(); const el = document.querySelector('.hourly-chart'); if (!el) return; hourlyChart = echarts.init(el);
+    if (hourlyChart) hourlyChart.dispose(); const el = panel.value?.querySelector('.hourly-chart'); if (!el) return; hourlyChart = echarts.init(el);
     hourlyChart.setOption({
-        tooltip: { trigger: 'axis', backgroundColor: topic.value.background, textStyle: { color: topic.value.color } }, grid: { top: '10', right: '20', left: '45', bottom: '30' },
+        tooltip: { renderMode: 'richText', trigger: 'axis', backgroundColor: topic.value.background, textStyle: { color: topic.value.color } }, grid: { top: '10', right: '20', left: '45', bottom: '30' },
         xAxis: { type: 'category', data: reportData.hourlyHeatmap.map(d => `${d.hour}:00`), axisLine: { lineStyle: { color: topic.value.axisColor } }, axisTick: { show: false }, axisLabel: { interval: 2, color: topic.value.color } },
         yAxis: { type: 'value', splitLine: { lineStyle: { color: topic.value.scaleLineColor } }, axisLine: { lineStyle: { color: topic.value.axisColor } } },
         series: [{ type: 'bar', data: reportData.hourlyHeatmap.map(d => d.count), barMaxWidth: 25, itemStyle: { color: new echarts.graphic.LinearGradient(0, 1, 0, 0, [{ offset: 0, color: 'rgba(60,178,255,0.3)' }, { offset: 1, color: '#3CB2FF' }]), borderRadius: [4, 4, 0, 0] } }]
     });
 }
 function createStatusPie() {
-    if (statusChart) statusChart.dispose(); const el = document.querySelector('.status-pie'); if (!el) return; statusChart = echarts.init(el);
+    if (statusChart) statusChart.dispose(); const el = panel.value?.querySelector('.status-pie'); if (!el) return; statusChart = echarts.init(el);
     const labels = { received: t('emailReceived'), sent: t('emailSent'), delivered: t('delivered') || 'Delivered', bounced: t('bounced') || 'Bounced', failed: t('failed') || 'Failed' };
     const pieData = Object.entries(reportData.statusBreakdown).filter(([k, v]) => v > 0 && labels[k]).map(([k, v]) => ({ name: labels[k], value: v }));
     if (!pieData.length) pieData.push({ name: t('noData'), value: 1 });
     statusChart.setOption({
-        tooltip: { trigger: 'item', backgroundColor: topic.value.background, textStyle: { color: topic.value.color }, formatter: p => `${p.marker} ${p.name}: ${p.value} (${p.percent}%)` },
+        tooltip: { renderMode: 'richText', trigger: 'item', backgroundColor: topic.value.background, textStyle: { color: topic.value.color }, formatter: p => `${p.marker} ${p.name}: ${p.value} (${p.percent}%)` },
         legend: { orient: 'vertical', left: 'left', top: 'center', textStyle: { color: topic.value.color } },
         series: [{ type: 'pie', radius: ['40%', '65%'], center: ['60%', '50%'], avoidLabelOverlap: false, itemStyle: { borderRadius: 4, borderColor: topic.value.borderColor, borderWidth: 2 }, label: { show: false }, emphasis: { label: { show: false } }, data: pieData, color: ['#3CB2FF', '#13DEB9', '#FBBF24', '#FF7F50', '#C084FC'] }]
     });

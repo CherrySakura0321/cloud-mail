@@ -44,6 +44,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  uiStore.writerRef = null
   window.removeEventListener('resize', handleResize)
 })
 </script>

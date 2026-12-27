@@ -4,15 +4,14 @@ import { folderList } from '@/request/folder.js'
 export const useFolderStore = defineStore('folder', {
     state: () => ({
         folders: [],
-        currentFolderId: null,
+        requestVersion: 0,
     }),
     actions: {
         async refreshFolders() {
-            const res = await folderList()
-            this.folders = res || []
-        },
-        setCurrentFolder(folderId) {
-            this.currentFolderId = folderId
+            const version = ++this.requestVersion
+            const token = localStorage.getItem('token')
+            const folders = await folderList()
+            if (version === this.requestVersion && token === localStorage.getItem('token')) this.folders = folders ?? []
         },
     },
 })

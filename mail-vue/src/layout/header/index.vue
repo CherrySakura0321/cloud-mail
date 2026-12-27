@@ -102,6 +102,7 @@
 import router from "@/router";
 import hanburger from '@/components/hamburger/index.vue'
 import {logout} from "@/request/login.js";
+import {clearClientSession} from "@/utils/client-session.js";
 import {Icon} from "@iconify/vue";
 import {useUiStore} from "@/store/ui.js";
 import {useUserStore} from "@/store/user.js";
@@ -253,13 +254,13 @@ function openDark(e) {
   const nextIsDark = !uiStore.dark
   const root = document.documentElement
 
-  if (!document.startViewTransition) {
+  if (!document.startViewTransition || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     switchDark(nextIsDark, root);
     return
   }
 
-  const x = e.clientX
-  const y = e.clientY
+  const x = e?.clientX ?? window.innerWidth / 2
+  const y = e?.clientY ?? window.innerHeight / 2
 
   const maxX = Math.max(x, window.innerWidth - x)
   const maxY = Math.max(y, window.innerHeight - y)
@@ -275,17 +276,17 @@ function openDark(e) {
     switchDark(nextIsDark, root);
   })
 
-  transition.finished.finally(() => {
+  transition.finished.catch(() => {}).then(() => {
     // 清理标记
     root.removeAttribute('data-theme-to')
   })
 }
 
 function switchDark(nextIsDark, root) {
-  root.setAttribute('class', nextIsDark ? 'dark' : '')
+  root.classList.toggle('dark', nextIsDark)
   const metaTag = document.getElementById('theme-color-meta');
   const isMobile =  !window.matchMedia("(pointer: fine) and (hover: hover)").matches;
-  metaTag.setAttribute('content', nextIsDark ? (isMobile ? '#141414' : '#000000') : (isMobile ? '#191A23' : '#F1F1F1'));
+  metaTag?.setAttribute('content', nextIsDark ? (isMobile ? '#141414' : '#000000') : (isMobile ? '#191A23' : '#F1F1F1'));
   uiStore.dark = nextIsDark
 }
 
@@ -301,7 +302,7 @@ function changeAside() {
 function clickLogout() {
   logoutLoading.value = true
   logout().then(() => {
-    localStorage.removeItem("token")
+    clearClientSession()
     router.replace('/login')
   }).finally(() => {
     logoutLoading.value = false

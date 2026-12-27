@@ -2,28 +2,31 @@
   <div class="box">
     <div class="header-actions">
       <Icon class="icon" icon="material-symbols-light:arrow-back-ios-new" width="20" height="20" @click="handleBack"/>
-      <Icon v-perm="'email:delete'" class="icon" icon="uiw:delete" width="16" height="16" @click="handleDelete"/>
-      <span class="star" v-if="emailStore.contentData.showStar">
+      <template v-if="messageReady">
+      <Icon v-perm="allMail ? 'all-email:delete' : 'email:delete'" class="icon" icon="uiw:delete" width="16" height="16" @click="handleDelete"/>
+      <span class="star" v-if="!allMail">
         <Icon class="icon" @click="changeStar" v-if="email.isStar" icon="fluent-color:star-16" width="20" height="20"/>
         <Icon class="icon" @click="changeStar" v-else icon="solar:star-line-duotone" width="18.5" height="18.5"/>
       </span>
-      <Icon class="icon" v-if="emailStore.contentData.showReply" v-perm="'email:send'"  @click="openReply" icon="fluent-mdl2:reply" width="19" height="19" />
-      <Icon class="icon" v-if="emailStore.contentData.showReply" v-perm="'email:send'"  @click="openForward" icon="iconoir:arrow-up-right" width="20" height="20" />
-      <el-popover v-perm="'ai:use'" placement="bottom" trigger="click" :width="120" v-model:visible="aiPopoverVisible">
+      <Icon class="icon" v-if="!allMail" v-perm="'email:send'"  @click="openReply" icon="fluent-mdl2:reply" width="19" height="19" />
+      <Icon class="icon" v-if="!allMail" v-perm="'email:send'"  @click="openForward" icon="iconoir:arrow-up-right" width="20" height="20" />
+      <el-popover v-if="!allMail && (hasPerm('ai:use') || hasPerm('ai:classify') || hasPerm('ai:tag'))" placement="bottom" trigger="click" :width="120" v-model:visible="aiPopoverVisible">
         <template #reference>
           <Icon class="icon" icon="fluent:brain-sparkle-24-regular" width="20" height="20" />
         </template>
         <div class="ai-action-list">
-          <div class="ai-action-item" @click="triggerAiAction('translate')">{{ $t('aiTranslate') }}</div>
-          <div class="ai-action-item" @click="triggerAiAction('summarize')">{{ $t('aiSummarize') }}</div>
-          <div class="ai-action-item" @click="triggerAiAction('reply')">{{ $t('aiReply') }}</div>
+          <div class="ai-action-item" v-perm="'ai:use'" @click="triggerAiAction('translate')">{{ $t('aiTranslate') }}</div>
+          <div class="ai-action-item" v-perm="'ai:use'" @click="triggerAiAction('summarize')">{{ $t('aiSummarize') }}</div>
+          <div class="ai-action-item" v-perm="['ai:use']" v-if="hasPerm('email:send')" @click="triggerAiAction('reply')">{{ $t('aiReply') }}</div>
           <div class="ai-action-item" v-perm="'ai:classify'" @click="handleAiClassify">{{ $t('aiClassify') }}</div>
           <div class="ai-action-item" v-perm="'ai:tag'" @click="handleAiTag">{{ $t('aiTagEmail') }}</div>
         </div>
       </el-popover>
+      </template>
     </div>
-    <div></div>
-    <el-scrollbar class="scrollbar">
+    <div v-if="detailLoading" v-loading="true" class="container">{{ $t('loadingMessage') }}</div>
+    <div v-else-if="!messageReady" class="container">{{ $t('noMessagesFound') }}</div>
+    <el-scrollbar v-else class="scrollbar">
       <div class="container">
         <div class="email-title">
           {{ email.subject }}
@@ -50,11 +53,11 @@
                 <div>{{ formatDetailDate(email.createTime) }}</div>
               </div>
               <!-- Folder & Tags display with manual actions -->
-              <div class="email-folder-tags">
-                <template v-if="email.folderName">
+              <div v-if="!allMail" class="email-folder-tags">
+                <template v-if="currentFolder">
                   <span class="folder-badge" @click="showFolderDialog = true">
-                    <Icon icon="mdi:folder-outline" width="14" height="14" />
-                    {{email.folderName}}
+                    <Icon :icon="currentFolder.icon || 'mdi:folder-outline'" width="14" height="14" />
+                    {{ currentFolder.name }}
                   </span>
                   <Icon class="tag-remove-icon" icon="mdi:close-circle" width="14" height="14"
                         @click="handleRemoveFolder" :title="$t('removeFolder')" />
@@ -149,7 +152,7 @@
           <span class="tag-dot" :style="{background: tg.color}"></span>
           {{tg.name}}
         </el-check-tag>
-        <div v-if="tagList.length === 0" class="empty-hint">{{$t('noFolder')}}</div>
+        <div v-if="tagList.length === 0" class="empty-hint">{{$t('noTags')}}</div>
       </div>
     </el-dialog>
   </div>
@@ -157,18 +160,16 @@
 <script setup>
 import ShadowHtml from '@/components/shadow-html/index.vue'
 import AiDialog from '@/components/ai-dialog/index.vue'
-import {computed, reactive, ref, watch, onMounted, onUnmounted, nextTick} from "vue";
-import {useRouter} from 'vue-router'
+import {computed, reactive, ref, watch, onMounted, onUnmounted} from "vue";
+import {useRoute, useRouter} from 'vue-router'
 import {ElMessage, ElMessageBox} from 'element-plus'
-import {emailDelete, emailRead, emailMoveFolder, emailSetTags} from "@/request/email.js";
+import {emailDelete, emailRead} from "@/request/email.js";
 import {Icon} from "@iconify/vue";
 import {useEmailStore} from "@/store/email.js";
 import {useAccountStore} from "@/store/account.js";
 import {formatDetailDate} from "@/utils/day.js";
 import {starAdd, starCancel} from "@/request/star.js";
 import {aiClassify as aiClassifyReq, aiTagEmail as aiTagReq} from "@/request/ai.js";
-import {folderList as fetchFolderList, folderAdd as fetchFolderAdd} from "@/request/folder.js";
-import {tagList as fetchTagList, tagAdd as fetchTagAdd} from "@/request/tag.js";
 import {getExtName, formatBytes} from "@/utils/file-utils.js";
 import {cvtR2Url,toOssDomain} from "@/utils/convert.js";
 import {getIconByName} from "@/utils/icon-utils.js";
@@ -180,6 +181,8 @@ import {useUiStore} from "@/store/ui.js";
 import {useI18n} from "vue-i18n";
 import {EmailUnreadEnum} from "@/enums/email-enum.js";
 import {callWriter} from "@/utils/writer-utils.js";
+import { hasPerm } from '@/perm/perm.js';
+import { emailTextFromHtml } from '@/utils/email-html.js';
 
 const { t } = useI18n()
 
@@ -188,6 +191,14 @@ const settingStore = useSettingStore();
 const accountStore = useAccountStore();
 const emailStore = useEmailStore();
 const router = useRouter()
+const route = useRoute()
+const detailLoading = ref(false)
+const allMail = computed(() => route.params.mailbox === 'all-mail')
+const messageReady = computed(() => Boolean(emailStore.contentData.email?.emailId))
+let detailRequest = 0
+const folderStore = useFolderStore()
+const tagStore = useTagStore()
+const currentFolder = computed(() => folderStore.folders.find(folder => folder.folderId === emailStore.contentData.email?.folderId))
 const sendNameRef = ref(null)
 const senderWrapped = ref(false)
 let senderResizeObserver = null
@@ -219,11 +230,25 @@ const sentViaEmail = computed(() => {
   return address
 })
 
-watch(() => accountStore.currentAccountId, () => {
-  handleBack()
+watch(() => accountStore.currentAccountId, (id, previous) => {
+  if (previous && id && route.name === 'content' && !allMail.value) handleBack()
 })
 
-let readRequesting = false
+watch(() => [route.params.mailbox, route.params.emailId], async ([mailbox, id]) => {
+  const request = ++detailRequest
+  emailStore.contentData.email = null
+  aiDialogVisible.value = false
+  detailLoading.value = Boolean(id)
+  if (!id) return
+  try {
+    const row = await emailStore.loadDetail(Number(id), mailbox === 'all-mail')
+    if (request === detailRequest) emailStore.contentData.email = row
+  } catch {
+    // The request reports its own error; the view keeps the message cleared.
+  } finally {
+    if (request === detailRequest) detailLoading.value = false
+  }
+}, { immediate: true })
 
 function contentWidth(el) {
   const range = document.createRange()
@@ -250,62 +275,37 @@ function updateSenderWrap() {
 }
 
 
-function tryMarkRead() {
-  if (!emailStore.contentData.showUnread || readRequesting) return
-  const current = email.value
-  if (!current?.emailId || current.unread !== EmailUnreadEnum.UNREAD) return
-
-  // 等详情数据就绪（detailMap 已写入，或正文已有内容）再标已读
-  const full = emailStore.detailMap[current.emailId]
-  const detailReady = !!full || !!(current.content || current.text)
-  if (!detailReady) return
-
-  readRequesting = true
-  const emailId = current.emailId
-  current.unread = EmailUnreadEnum.READ
-  if (emailStore.detailMap[emailId]) {
-    emailStore.detailMap[emailId].unread = EmailUnreadEnum.READ
+watch(() => emailStore.contentData.email, async message => {
+  if (allMail.value || !message || message.unread !== EmailUnreadEnum.UNREAD) return
+  try {
+    await emailRead([message.emailId])
+    emailStore.markListRead(message.emailId)
+  } catch {
+    // A failed update leaves the visible read state unchanged.
   }
-  emailStore.markListRead(emailId)
-  emailRead([emailId]).finally(() => {
-    readRequesting = false
-  })
-}
+}, { flush: 'post' })
 
-watch(
-  () => [
-    email.value?.emailId,
-    email.value?.content,
-    email.value?.text,
-    emailStore.detailMap[email.value?.emailId]
-  ],
-  () => tryMarkRead(),
-  { flush: 'post' }
-)
-
-watch(
-  () => [email.value?.name, email.value?.sendEmail, sentViaEmail.value],
-  () => nextTick(updateSenderWrap)
-)
+watch(sendNameRef, (element, previous) => {
+  if (previous) senderResizeObserver?.unobserve(previous)
+  if (element) senderResizeObserver?.observe(element)
+  updateSenderWrap()
+}, { flush: 'post' })
 
 onMounted(() => {
-  tryMarkRead()
-  window.addEventListener('keydown', handleKeyDown);
-  senderResizeObserver = new ResizeObserver(() => updateSenderWrap())
+  window.addEventListener('keydown', handleKeyDown)
+  senderResizeObserver = new ResizeObserver(updateSenderWrap)
   if (sendNameRef.value) senderResizeObserver.observe(sendNameRef.value)
-  nextTick(updateSenderWrap)
 })
 
 onUnmounted(() => {
-  emailStore.contentData.showUnread = false;
-  readRequesting = false
-  window.removeEventListener('keydown', handleKeyDown);
+  detailRequest++
+  window.removeEventListener('keydown', handleKeyDown)
   senderResizeObserver?.disconnect()
 })
 
 function handleKeyDown(event) {
   if (event.key !== 'Escape') return;
-  if (showPreview.value) return;
+  if (showPreview.value || aiDialogVisible.value || showFolderDialog.value || showTagDialog.value) return;
   if (document.querySelector('.el-message-box')) return;
   const writeBox = document.querySelector('.write-box');
   if (writeBox && writeBox.offsetParent !== null) return;
@@ -329,10 +329,7 @@ function triggerAiAction(action) {
 
 function handleAiAction(command) {
   aiAction.value = command
-  const domain = settingStore.settings.r2Domain
-  aiContent.value = email.value.content
-    ? email.value.content.replace(/{{domain}}/g, toOssDomain(domain) + '/')
-    : email.value.text || ''
+  aiContent.value = email.value.text?.trim() || emailTextFromHtml(email.value.content)
   aiMetadata.value = {
     from: `${email.value.name} <${email.value.sendEmail}>`,
     to: formateReceive(email.value.recipient),
@@ -348,7 +345,8 @@ function handleAiInsert(aiContent) {
 }
 
 function toMessage(message) {
-  return  message ? JSON.parse(message).message : '';
+  if (!message) return ''
+  try { return JSON.parse(message)?.message ?? '' } catch { return message }
 }
 
 function formatImage(content) {
@@ -371,8 +369,12 @@ function isImage(filename) {
 
 function formateReceive(recipient) {
   if (!recipient) return ''
-  recipient = JSON.parse(recipient)
-  return recipient.map(item => item.address).join(', ')
+  try {
+    const addresses = typeof recipient === 'string' ? JSON.parse(recipient) : recipient
+    return Array.isArray(addresses) ? addresses.map(item => typeof item === 'string' ? item : item?.address).filter(Boolean).join(', ') : ''
+  } catch {
+    return ''
+  }
 }
 
 function changeStar() {
@@ -401,143 +403,94 @@ function changeStar() {
   }
 }
 
-const handleBack = () => {
-  router.back()
+function handleBack() {
+  if (router.options.history.state.back) {
+    router.back()
+    return
+  }
+  if (route.query.folder) return router.replace({name: 'email-folder', params: {folderId: route.query.folder}})
+  if (route.query.tag) return router.replace({name: 'email-tag', params: {tagId: route.query.tag}})
+  const routes = { inbox: 'email', sent: 'send', starred: 'star', 'all-mail': 'all-email' }
+  const name = routes[route.params.mailbox] ?? 'email'
+  return router.replace({name: router.hasRoute(name) ? name : 'email'})
 }
 
-const handleDelete = () => {
-  ElMessageBox.confirm(t('delEmailConfirm'), {
-    confirmButtonText: t('confirm'),
-    cancelButtonText: t('cancel'),
-    type: 'warning'
-  }).then(() => {
-    if (emailStore.contentData.delType === 'logic') {
-      emailDelete(email.value.emailId).then(() => {
-        ElMessage({
-          message: t('delSuccessMsg'),
-          type: 'success',
-          plain: true,
-        })
-        emailStore.deleteIds = [email.value.emailId]
-      })
-    } else  {
-
-      allEmailDelete(email.value.emailId).then(() => {
-        ElMessage({
-          message: t('delSuccessMsg'),
-          type: 'success',
-          plain: true,
-        })
-        emailStore.deleteIds = [email.value.emailId]
-      })
-    }
-
-    router.back()
-  })
+async function handleDelete() {
+  const id = email.value.emailId
+  const global = allMail.value
+  try {
+    await ElMessageBox.confirm(t('delEmailConfirm'), {
+      confirmButtonText: t('confirm'), cancelButtonText: t('cancel'), type: 'warning'
+    })
+    await (global ? allEmailDelete(id) : emailDelete(id))
+    emailStore.deleteIds = [id]
+    ElMessage.success(t('delSuccessMsg'))
+    if (email.value.emailId === id) handleBack()
+  } catch {}
 }
 
 const showFolderDialog = ref(false)
 const showTagDialog = ref(false)
-const folderList = ref([])
-const tagList = ref([])
-
-watch(showFolderDialog, async (v) => {
-  if (v) folderList.value = await fetchFolderList()
-})
-
-watch(showTagDialog, async (v) => {
-  if (v) tagList.value = await fetchTagList()
-})
+const folderList = computed(() => folderStore.folders)
+const tagList = computed(() => tagStore.tags)
+const organizing = ref(false)
 
 function isTagChecked(tagId) {
-  return (email.value.tagList || []).some(t => t.tagId === tagId)
+  return (email.value.tagList ?? []).some(tag => tag.tagId === tagId)
 }
 
-async function handleMoveToFolder(f) {
+async function organize(operation) {
+  if (organizing.value || !email.value.emailId) return
+  const id = email.value.emailId
+  organizing.value = true
   try {
-    await emailMoveFolder(String(email.value.emailId), f.folderId)
-    email.value.folderId = f.folderId
-    email.value.folderName = f.name
+    await operation(id)
+  } catch {
+    // The API error is shown by the shared request handler.
+  } finally {
+    organizing.value = false
+  }
+}
+
+function handleMoveToFolder(folder) {
+  return organize(async id => {
+    await emailStore.moveMessages([id], folder?.folderId ?? null)
     showFolderDialog.value = false
     ElMessage.success(t('folderUpdated'))
-  } catch (e) {
-    console.error(e)
-  }
+  })
 }
 
-async function handleRemoveFolder() {
-  try {
-    await emailMoveFolder(String(email.value.emailId), null)
-    email.value.folderId = null
-    email.value.folderName = null
-    ElMessage.success(t('folderUpdated'))
-  } catch (e) {
-    console.error(e)
-  }
+function handleRemoveFolder() {
+  return handleMoveToFolder(null)
 }
 
-async function handleToggleTag(tg) {
-  try {
-    let currentIds = (email.value.tagList || []).map(t => t.tagId)
-    const idx = currentIds.indexOf(tg.tagId)
-    if (idx >= 0) {
-      currentIds.splice(idx, 1)
-    } else {
-      currentIds.push(tg.tagId)
-    }
-    await emailSetTags(email.value.emailId, currentIds)
-    if (idx >= 0) {
-      email.value.tagList = email.value.tagList.filter(t => t.tagId !== tg.tagId)
-    } else {
-      email.value.tagList = email.value.tagList || []
-      email.value.tagList.push({tagId: tg.tagId, tagName: tg.name, tagColor: tg.color})
-    }
-  } catch (e) {
-    console.error(e)
-  }
+function handleToggleTag(tag) {
+  return organize(id => emailStore.changeTags([id], [tag], isTagChecked(tag.tagId) ? 'remove' : 'add'))
 }
 
-async function handleRemoveTag(tg) {
-  try {
-    let currentIds = (email.value.tagList || []).map(t => t.tagId).filter(id => id !== tg.tagId)
-    await emailSetTags(email.value.emailId, currentIds)
-    email.value.tagList = email.value.tagList.filter(t => t.tagId !== tg.tagId)
-  } catch (e) {
-    console.error(e)
-  }
+function handleRemoveTag(tag) {
+  return organize(id => emailStore.changeTags([id], [tag], 'remove'))
 }
 
-async function handleAiClassify() {
+function handleAiClassify() {
   aiPopoverVisible.value = false
-  try {
-    ElMessage.info(t('aiClassifying'))
-    const res = await aiClassifyReq(email.value.emailId)
-    if (res) {
-      email.value.folderId = res.folder?.folderId
-      email.value.folderName = res.folder?.name
-      ElMessage.success(t('aiClassifySuccess'))
-    }
-  } catch (e) {
-    console.error(e)
-  }
+  return organize(async id => {
+    const result = await aiClassifyReq(id)
+    emailStore.applyFolder([id], result.folder.folderId)
+    await folderStore.refreshFolders()
+    ElMessage.success(t('aiClassifySuccess'))
+  })
 }
 
-async function handleAiTag() {
+function handleAiTag() {
   aiPopoverVisible.value = false
-  try {
-    ElMessage.info(t('aiTagging'))
-    const res = await aiTagReq(email.value.emailId)
-    if (res && res.length > 0) {
-      email.value.tagList = res.map(tg => ({
-        tagId: tg.tagId,
-        tagName: tg.name,
-        tagColor: tg.color
-      }))
-      ElMessage.success(t('aiTagSuccess'))
-    }
-  } catch (e) {
-    console.error(e)
-  }
+  return organize(async id => {
+    const tags = await aiTagReq(id)
+    if (!tags?.length) return
+    emailStore.applyTags([id], tags, 'add')
+    await tagStore.refreshTags()
+    ElMessage.success(t('aiTagSuccess'))
+  })
 }
 </script>
 <style scoped lang="scss">

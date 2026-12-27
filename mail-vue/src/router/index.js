@@ -22,7 +22,7 @@ const routes = [
                 }
             },
             {
-                path: '/:mailbox(inbox|starred|sent|all-mail)/messages',
+                path: '/:mailbox(inbox|starred|sent|all-mail)/messages/:emailId?',
                 name: 'content',
                 component: () => import('@/views/content/index.vue'),
                 meta: {
@@ -30,6 +30,18 @@ const routes = [
                     name: 'content',
                     menu: false
                 }
+            },
+            {
+                path: '/folder-manage',
+                name: 'folder-manage',
+                component: () => import('@/views/folder/index.vue'),
+                meta: { title: 'folderManage' }
+            },
+            {
+                path: '/tag-manage',
+                name: 'tag-manage',
+                component: () => import('@/views/tag/index.vue'),
+                meta: { title: 'tagManage' }
             },
             {
                 path: '/settings',
@@ -144,7 +156,7 @@ router.beforeEach((to, from, next) => {
     }
 
     if (token && to.path.startsWith('/login')) {
-        return next(from.path)
+        return next({ name: 'email' })
     }
 
     next()
@@ -160,21 +172,16 @@ function loadBackground(next) {
         const src = cvtR2Url(settingStore.settings.background);
 
         const img = new Image();
-        img.src = src;
-
-        img.onload = () => {
+        const finish = () => {
+            clearTimeout(backgroundTimer)
+            img.onload = null
+            img.onerror = null
             next()
-        };
-
-        img.onerror = () => {
-            console.warn("背景图片加载失败:", img.src);
-            next()
-        };
-
-        setTimeout(() => {
-            console.warn("背景加载超时，已放行");
-            next()
-        }, 3000)
+        }
+        const backgroundTimer = setTimeout(finish, 3000)
+        img.onload = finish
+        img.onerror = finish
+        img.src = src
 
     } else {
         next()
