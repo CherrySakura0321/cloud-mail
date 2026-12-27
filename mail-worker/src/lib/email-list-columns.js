@@ -21,6 +21,7 @@ export const emailListColumns = getTableColumns(email);
 /** 摘要查询：列表 + 详情头部；有 text 则不读 content，没有才查 content（去空白），响应里不返回 content */
 export const emailBriefColumns = {
 	emailId: email.emailId,
+	accountId: email.accountId,
 	sendEmail: email.sendEmail,
 	name: email.name,
 	subject: email.subject,
@@ -33,6 +34,7 @@ export const emailBriefColumns = {
 	message: email.message,
 	unread: email.unread,
 	createTime: email.createTime,
+	trashTime: email.trashTime,
 	isDel: email.isDel,
 	folderId: email.folderId,
 	content: sql`CASE WHEN trim(coalesce(${email.text}, '')) != '' THEN NULL ELSE ${sqlStripWhitespace(email.content)} END`.as('content'),

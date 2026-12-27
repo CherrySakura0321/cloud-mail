@@ -1,4 +1,4 @@
-import { parseHTML } from 'linkedom';
+import { DOMParser, parseHTML } from 'linkedom';
 import settingService from './setting-service';
 
 // 可能带远程图地址的属性；data-* 覆盖懒加载写法。
@@ -6,21 +6,75 @@ const ATTRS = ['src', 'poster', 'background', 'data-src', 'data-original', 'data
 
 const PROXY_MEDIA_TYPES = new Set([
 	'image/avif', 'image/bmp', 'image/gif', 'image/jpeg', 'image/pjpeg', 'image/png', 'image/webp',
-	'image/apng', 'image/x-icon', 'image/vnd.microsoft.icon'
+	'image/apng', 'image/jxl', 'image/x-icon', 'image/vnd.microsoft.icon', 'image/svg+xml'
 ]);
 
 const PROXY_IMAGE_EXTENSIONS = new Map([
 	['avif', 'image/avif'], ['bmp', 'image/bmp'], ['gif', 'image/gif'],
 	['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['jpe', 'image/jpeg'], ['jfif', 'image/jpeg'],
 	['pjpeg', 'image/pjpeg'], ['png', 'image/png'], ['webp', 'image/webp'],
-	['apng', 'image/apng'], ['ico', 'image/x-icon']
+	['apng', 'image/apng'], ['jxl', 'image/jxl'], ['ico', 'image/x-icon'], ['svg', 'image/svg+xml']
 ]);
 
 const PROXY_IP_PLACEHOLDER = '192.0.2.1';
 const PROXY_LINK_TTL = 3600;
-const PROXY_MAX_REDIRECTS = 5;
+const PROXY_MAX_REDIRECTS = 20;
+const SVG_LIMIT = 512 * 1024;
 const PROXY_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const encoder = new TextEncoder();
+const svgElements = new Set([
+	'svg', 'g', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'defs',
+	'linearGradient', 'radialGradient', 'stop', 'clipPath', 'mask', 'title', 'desc', 'text', 'tspan'
+]);
+const svgAttributes = new Set([
+	'id', 'width', 'height', 'viewBox', 'preserveAspectRatio', 'd', 'points', 'x', 'y', 'x1', 'y1', 'x2', 'y2',
+	'cx', 'cy', 'r', 'rx', 'ry', 'fx', 'fy', 'transform', 'gradientTransform', 'gradientUnits', 'spreadMethod',
+	'fill', 'fill-opacity', 'fill-rule', 'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap',
+	'stroke-linejoin', 'stroke-miterlimit', 'stroke-dasharray', 'stroke-dashoffset', 'opacity',
+	'clip-path', 'clip-rule', 'clipPathUnits', 'mask', 'maskUnits', 'maskContentUnits',
+	'offset', 'stop-color', 'stop-opacity', 'font-family', 'font-size', 'text-anchor', 'dx', 'dy'
+]);
+const svgPaintRefs = new Set(['fill', 'stroke', 'clip-path', 'mask']);
+
+async function sanitizeSvg(body) {
+	const reader = body.getReader();
+	const decoder = new TextDecoder('utf-8', { fatal: true });
+	let source = '';
+	let bytes = 0;
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			bytes += value.byteLength;
+			if (bytes > SVG_LIMIT) {
+				await reader.cancel();
+				return null;
+			}
+			source += decoder.decode(value, { stream: true });
+		}
+		source += decoder.decode();
+	} finally {
+		reader.releaseLock();
+	}
+	if (/<!\s*(DOCTYPE|ENTITY)/i.test(source)) return null;
+	const root = new DOMParser().parseFromString(source, 'image/svg+xml').documentElement;
+	if (root?.localName !== 'svg') return null;
+	for (const node of [root, ...root.querySelectorAll('*')]) {
+		if (!svgElements.has(node.localName)) {
+			node.remove();
+			continue;
+		}
+		for (const { name, value } of [...node.attributes]) {
+			const localRef = svgPaintRefs.has(name) && /^url\(#[a-z0-9_.:-]+\)$/i.test(value);
+			if (!svgAttributes.has(name) || (!localRef && /[()]/.test(value) && !name.toLowerCase().endsWith('transform')) ||
+				(name.toLowerCase().endsWith('transform') && !/^[a-z0-9(),. +-]+$/i.test(value))) {
+				node.removeAttribute(name);
+			}
+		}
+	}
+	root.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+	return root.toString();
+}
 
 const proxyService = {
 
@@ -83,13 +137,17 @@ const proxyService = {
 
 			const requestOptions = {
 				redirect: 'manual',
+				signal: AbortSignal.timeout(15000),
 				// 使用文档保留地址覆盖可修改的访客 IP 头。
 				headers: {
+					Accept: 'image/avif,image/webp,image/apng,image/svg+xml,image/*;q=0.9,*/*;q=0.5',
+					'User-Agent': 'Mozilla/5.0 (compatible; CloudMail Image Proxy)',
 					'X-Real-IP': PROXY_IP_PLACEHOLDER,
 					'CF-Connecting-IP': PROXY_IP_PLACEHOLDER
 				}
 			};
 
+			const visited = new Set([target.href]);
 			let res = await fetch(target.href, requestOptions);
 
 			for (let redirects = 0; PROXY_REDIRECT_STATUSES.has(res.status); redirects++) {
@@ -99,15 +157,16 @@ const proxyService = {
 					return new Response(null, { status: 502 });
 				}
 				target = this.proxyTarget(location, target);
-				if (!target) {
+				if (!target || visited.has(target.href)) {
 					return new Response(null, { status: 502 });
 				}
+				visited.add(target.href);
 				res = await fetch(target.href, requestOptions);
 			}
 
 			if (!res.ok) {
 				await res.body?.cancel();
-				return new Response(null, { status: 502 });
+				return new Response(null, { status: res.status });
 			}
 
 			let type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
@@ -128,8 +187,13 @@ const proxyService = {
 				'X-Content-Type-Options': 'nosniff',
 				'Content-Security-Policy': "sandbox; default-src 'none'",
 				'Referrer-Policy': 'no-referrer',
-				'Cache-Control': 'public, max-age=3600'
+				'Cache-Control': 'public, max-age=' + Math.max(0, Number(exp) - Math.floor(Date.now() / 1000))
 			});
+
+			if (type === 'image/svg+xml') {
+				const svg = await sanitizeSvg(res.body);
+				return svg ? new Response(svg, { status: 200, headers }) : new Response(null, { status: 415 });
+			}
 
 			const disposition = res.headers.get('Content-Disposition');
 			if (disposition) {

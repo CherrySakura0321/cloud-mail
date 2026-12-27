@@ -15,8 +15,18 @@ app.get('/email/latest', async (c) => {
 });
 
 app.get('/email/detail', async (c) => {
-	const data = await emailService.detail(c, c.req.query('emailId'), userContext.getUserId(c));
+	const data = await emailService.detail(c, c.req.query('emailId'), userContext.getUserId(c), c.req.query('folder'));
 	return c.json(result.ok(data));
+});
+
+app.put('/email/restore', async (c) => {
+	await emailService.restore(c, await c.req.json(), userContext.getUserId(c));
+	return c.json(result.ok());
+});
+
+app.delete('/email/trashDelete', async (c) => {
+	await emailService.trashDelete(c, c.req.query(), userContext.getUserId(c));
+	return c.json(result.ok());
 });
 
 app.delete('/email/delete', async (c) => {

@@ -4,20 +4,21 @@ const app = new Hono();
 import result from '../model/result';
 import { cors } from 'hono/cors';
 import BizError from '../error/biz-error';
+import { errorDetails } from '../error/error-details';
 
 app.use('*', cors());
 
 app.onError((err, c) => {
 	if (err instanceof BizError) return c.json(result.fail(err.message, err.code));
 
-	console.error('Request failed', { name: err.name, method: c.req.method, route: c.req.routePath });
+	console.error('Request failed', { ...errorDetails(err), method: c.req.method, route: c.req.routePath });
 	if (c.req.path.startsWith('/init/')) return c.text('Database initialization failed', 500);
 
-	if (err.message === `Cannot read properties of undefined (reading 'put')`) {
+	if (/^Cannot read properties of undefined \(reading '(get|put)'\)$/.test(err.message)) {
 		return c.json(result.fail('KV数据库未绑定<br/>KV database not bound',502));
 	}
 
-	if (err.message === `Cannot read properties of undefined (reading 'prepare')`) {
+	if (err.message === 'D1 database not bound' || err.message === `Cannot read properties of undefined (reading 'prepare')`) {
 		return c.json(result.fail('D1数据库未绑定<br/>D1 database not bound',502));
 	}
 

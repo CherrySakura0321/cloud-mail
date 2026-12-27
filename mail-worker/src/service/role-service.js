@@ -12,9 +12,16 @@ import { t } from '../i18n/i18n.js';
 import emailUtils from '../utils/email-utils';
 import { idValues, positiveId } from '../utils/mail-ids';
 
+function validateFolderCount(count) {
+	if (count !== undefined && (!Number.isSafeInteger(count) || count < 0 || count > 99999)) {
+		throw new BizError(t('invalidFolderCount'));
+	}
+}
+
 const roleService = {
 
 	async add(c, params, userId) {
+		validateFolderCount(params.folderCount);
 
 		let { name, permIds, banEmail, availDomain } = params;
 
@@ -33,17 +40,15 @@ const roleService = {
 		availDomain = availDomain.join(',');
 
 		const { roleId, isDefault, createTime, ...fields } = params;
-		const roleRow = await orm(c).insert(role).values({ ...fields, banEmail, availDomain, userId }).returning().get();
-
-		if (permIds.length === 0) {
-			return;
+		const db = orm(c);
+		const statements = [db.insert(role).values({ ...fields, banEmail, availDomain, userId })];
+		if (permIds.length) {
+			const ids = permIds.map(permId => positiveId(permId, 'unauthorized'));
+			const grants = db.select({ id: sql`NULL`, roleId: sql`last_insert_rowid()`, permId: perm.permId }).from(perm)
+				.where(and(inArray(perm.permId, idValues(ids)), eq(perm.type, permConst.type.BUTTON)));
+			statements.push(db.insert(rolePerm).select(grants));
 		}
-
-		const rolePermList = permIds.map(permId => ({ permId, roleId: roleRow.roleId }));
-
-		await orm(c).insert(rolePerm).values(rolePermList).run();
-
-
+		await db.batch(statements);
 	},
 
 	async roleList(c) {
@@ -63,6 +68,7 @@ const roleService = {
 	},
 
 	async setRole(c, params) {
+		validateFolderCount(params.folderCount);
 
 		const { name, permIds, roleId, banEmail, availDomain, isDefault, userId, createTime, ...fields } = params;
 

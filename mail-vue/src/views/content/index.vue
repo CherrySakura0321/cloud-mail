@@ -4,13 +4,24 @@
       <Icon class="icon" icon="material-symbols-light:arrow-back-ios-new" width="20" height="20" @click="handleBack"/>
       <template v-if="messageReady">
       <Icon v-perm="allMail ? 'all-email:delete' : 'email:delete'" class="icon" icon="uiw:delete" width="16" height="16" @click="handleDelete"/>
+      <ActionTip v-if="isTrash" :label="t('restoreMail')">
+        <button class="mail-action icon" type="button" :aria-label="t('restoreMail')" @click="handleRestore">
+          <Icon icon="carbon:reset-alt" width="20" height="20" />
+        </button>
+      </ActionTip>
+      <ActionTip v-if="!allMail && email.type === 0" :label="t(readLabel)">
+        <button class="mail-action icon" type="button" :aria-label="t(readLabel)" :disabled="markingRead" @click="toggleUnread">
+          <Icon :icon="email.unread === EmailUnreadEnum.UNREAD ? 'fluent:mail-read-20-regular' : 'fluent:mail-unread-20-regular'"
+                width="20" height="20" />
+        </button>
+      </ActionTip>
       <span class="star" v-if="!allMail">
         <Icon class="icon" @click="changeStar" v-if="email.isStar" icon="fluent-color:star-16" width="20" height="20"/>
         <Icon class="icon" @click="changeStar" v-else icon="solar:star-line-duotone" width="18.5" height="18.5"/>
       </span>
-      <Icon class="icon" v-if="!allMail" v-perm="'email:send'"  @click="openReply" icon="fluent-mdl2:reply" width="19" height="19" />
-      <Icon class="icon" v-if="!allMail" v-perm="'email:send'"  @click="openForward" icon="iconoir:arrow-up-right" width="20" height="20" />
-      <el-popover v-if="!allMail && (hasPerm('ai:use') || hasPerm('ai:classify') || hasPerm('ai:tag'))" placement="bottom" trigger="click" :width="120" v-model:visible="aiPopoverVisible">
+      <Icon class="icon" v-if="!allMail && !isTrash" v-perm="'email:send'"  @click="openReply" icon="fluent-mdl2:reply" width="19" height="19" />
+      <Icon class="icon" v-if="!allMail && !isTrash" v-perm="'email:send'"  @click="openForward" icon="iconoir:arrow-up-right" width="20" height="20" />
+      <el-popover v-if="!allMail && !isTrash && (hasPerm('ai:use') || hasPerm('ai:classify') || hasPerm('ai:tag'))" placement="bottom" trigger="click" :width="120" v-model:visible="aiPopoverVisible">
         <template #reference>
           <Icon class="icon" icon="fluent:brain-sparkle-24-regular" width="20" height="20" />
         </template>
@@ -54,25 +65,24 @@
               </div>
               <!-- Folder & Tags display with manual actions -->
               <div v-if="!allMail" class="email-folder-tags">
-                <template v-if="currentFolder">
-                  <span class="folder-badge" @click="showFolderDialog = true">
-                    <Icon :icon="currentFolder.icon || 'mdi:folder-outline'" width="14" height="14" />
-                    {{ currentFolder.name }}
-                  </span>
-                  <Icon class="tag-remove-icon" icon="mdi:close-circle" width="14" height="14"
-                        @click="handleRemoveFolder" :title="$t('removeFolder')" />
-                </template>
-                <span class="folder-badge folder-badge-add" v-else @click="showFolderDialog = true">
-                  <Icon icon="mdi:folder-plus-outline" width="14" height="14" />
-                  {{$t('moveToFolder')}}
+                <span v-if="isTrash && currentFolder" class="folder-badge">
+                  <Icon :icon="currentFolder.icon || 'mdi:folder-outline'" width="14" height="14" />
+                  {{ currentFolder.name }}
                 </span>
+                <FolderMenu v-if="!isTrash" :folders="folderList" :current-id="email.folderId"
+                            :email-ids="[email.emailId]" :moving="organizing" @move="handleMoveToFolder">
+                  <button class="folder-badge mail-action" type="button" :aria-label="t('moveToFolder')">
+                    <Icon :icon="currentFolder?.icon || 'mdi:folder-outline'" width="14" height="14" />
+                    {{ currentFolder?.name || t('moveToFolder') }}
+                  </button>
+                </FolderMenu>
                 <span class="tag-badge" v-for="tg in (email.tagList || [])" :key="tg.tagId"
                       :style="{borderColor: tg.tagColor, color: tg.tagColor}">
                   {{tg.tagName}}
-                  <Icon class="tag-remove-icon" icon="mdi:close-circle" width="12" height="12"
+                  <Icon v-if="!isTrash" class="tag-remove-icon" icon="mdi:close-circle" width="12" height="12"
                         @click.stop="handleRemoveTag(tg)" />
                 </span>
-                <span class="tag-badge tag-badge-add" @click="showTagDialog = true">
+                <span v-if="!isTrash" class="tag-badge tag-badge-add" @click="showTagDialog = true">
                   <Icon icon="mdi:tag-plus-outline" width="14" height="14" />
                   {{$t('addTag')}}
                 </span>
@@ -129,20 +139,6 @@
       @insert="handleAiInsert"
     />
 
-    <!-- Manual folder select dialog -->
-    <el-dialog v-model="showFolderDialog" :title="$t('selectFolder')" width="360px" append-to-body>
-      <div class="folder-select-list">
-        <div class="folder-select-item" v-for="f in folderList" :key="f.folderId"
-             :class="{active: email.folderId === f.folderId}" @click="handleMoveToFolder(f)">
-          <Icon :icon="f.icon || 'mdi:folder-outline'" width="18" height="18" />
-          <span>{{f.name}}</span>
-          <Icon v-if="email.folderId === f.folderId" icon="mdi:check" width="16" height="16" style="margin-left:auto;color:var(--el-color-primary)" />
-        </div>
-        <div v-if="folderList.length === 0" class="empty-hint">{{$t('noFolder')}}</div>
-      </div>
-    </el-dialog>
-
-    <!-- Manual tag select dialog -->
     <el-dialog v-model="showTagDialog" :title="$t('selectTags')" width="360px" append-to-body>
       <div class="tag-select-list">
         <el-check-tag v-for="tg in tagList" :key="tg.tagId"
@@ -162,8 +158,8 @@ import ShadowHtml from '@/components/shadow-html/index.vue'
 import AiDialog from '@/components/ai-dialog/index.vue'
 import {computed, reactive, ref, watch, onMounted, onUnmounted} from "vue";
 import {useRoute, useRouter} from 'vue-router'
-import {ElMessage, ElMessageBox} from 'element-plus'
-import {emailDelete, emailRead} from "@/request/email.js";
+import {ElMessage} from 'element-plus'
+import {emailDelete, emailRead, trashDelete} from "@/request/email.js";
 import {Icon} from "@iconify/vue";
 import {useEmailStore} from "@/store/email.js";
 import {useAccountStore} from "@/store/account.js";
@@ -183,6 +179,9 @@ import {EmailUnreadEnum} from "@/enums/email-enum.js";
 import {callWriter} from "@/utils/writer-utils.js";
 import { hasPerm } from '@/perm/perm.js';
 import { emailTextFromHtml } from '@/utils/email-html.js';
+import { useMailActions } from '@/composables/useMailActions.js';
+import ActionTip from '@/components/email-scroll/action-tip.vue';
+import FolderMenu from '@/components/email-scroll/folder-menu.vue';
 
 const { t } = useI18n()
 
@@ -190,8 +189,12 @@ const uiStore = useUiStore();
 const settingStore = useSettingStore();
 const accountStore = useAccountStore();
 const emailStore = useEmailStore();
+const { changeMail, restoreMail } = useMailActions();
+const markingRead = ref(false);
+const changingStar = ref(false);
 const router = useRouter()
 const route = useRoute()
+const isTrash = computed(() => route.params.mailbox === 'trash')
 const detailLoading = ref(false)
 const allMail = computed(() => route.params.mailbox === 'all-mail')
 const messageReady = computed(() => Boolean(emailStore.contentData.email?.emailId))
@@ -219,6 +222,7 @@ const email = computed(() => emailStore.contentData.email || {
   recipient: '[]',
 })
 
+const readLabel = computed(() => email.value.unread === EmailUnreadEnum.UNREAD ? 'markAsRead' : 'markAsUnread')
 const ccText = computed(() => formateReceive(email.value.cc))
 
 const sentViaEmail = computed(() => {
@@ -231,7 +235,7 @@ const sentViaEmail = computed(() => {
 })
 
 watch(() => accountStore.currentAccountId, (id, previous) => {
-  if (previous && id && route.name === 'content' && !allMail.value) handleBack()
+  if (previous && id && route.name === 'content' && ['inbox', 'sent'].includes(route.params.mailbox)) handleBack()
 })
 
 watch(() => [route.params.mailbox, route.params.emailId], async ([mailbox, id]) => {
@@ -241,7 +245,7 @@ watch(() => [route.params.mailbox, route.params.emailId], async ([mailbox, id]) 
   detailLoading.value = Boolean(id)
   if (!id) return
   try {
-    const row = await emailStore.loadDetail(Number(id), mailbox === 'all-mail')
+    const row = await emailStore.loadDetail(Number(id), mailbox === 'all-mail', mailbox)
     if (request === detailRequest) emailStore.contentData.email = row
   } catch {
     // The request reports its own error; the view keeps the message cleared.
@@ -275,15 +279,27 @@ function updateSenderWrap() {
 }
 
 
-watch(() => emailStore.contentData.email, async message => {
-  if (allMail.value || !message || message.unread !== EmailUnreadEnum.UNREAD) return
-  try {
-    await emailRead([message.emailId])
-    emailStore.markListRead(message.emailId)
-  } catch {
-    // A failed update leaves the visible read state unchanged.
-  }
+watch(() => emailStore.contentData.email, message => {
+  if (allMail.value || message?.type !== 0 || message.unread !== EmailUnreadEnum.UNREAD) return
+  void setRead(message, EmailUnreadEnum.READ)
 }, { flush: 'post' })
+
+async function setRead(message, unread) {
+  if (markingRead.value) return
+  markingRead.value = true
+  const request = detailRequest
+  try {
+    await emailRead([message.emailId], unread)
+    if (request === detailRequest) emailStore.markListRead(message.emailId, unread)
+  } catch {} finally {
+    markingRead.value = false
+  }
+}
+
+function toggleUnread() {
+  const unread = email.value.unread === EmailUnreadEnum.UNREAD ? EmailUnreadEnum.READ : EmailUnreadEnum.UNREAD
+  return setRead(email.value, unread)
+}
 
 watch(sendNameRef, (element, previous) => {
   if (previous) senderResizeObserver?.unobserve(previous)
@@ -305,7 +321,7 @@ onUnmounted(() => {
 
 function handleKeyDown(event) {
   if (event.key !== 'Escape') return;
-  if (showPreview.value || aiDialogVisible.value || showFolderDialog.value || showTagDialog.value) return;
+  if (showPreview.value || aiDialogVisible.value || showTagDialog.value) return;
   if (document.querySelector('.el-message-box')) return;
   const writeBox = document.querySelector('.write-box');
   if (writeBox && writeBox.offsetParent !== null) return;
@@ -377,59 +393,52 @@ function formateReceive(recipient) {
   }
 }
 
-function changeStar() {
-  if (email.value.isStar) {
-    email.value.isStar = 0;
-    starCancel(email.value.emailId).then(() => {
-      email.value.isStar = 0;
-      emailStore.cancelStarEmailId = email.value.emailId
-      setTimeout(() => emailStore.cancelStarEmailId = 0)
-      emailStore.starScroll?.deleteEmail([email.value.emailId])
-    }).catch((e) => {
-      console.error(e)
-      email.value.isStar = 1;
-    })
-  } else {
-    email.value.isStar = 1;
-    starAdd(email.value.emailId).then(() => {
-      email.value.isStar = 1;
-      emailStore.addStarEmailId = email.value.emailId
-      setTimeout(() => emailStore.addStarEmailId = 0)
-      emailStore.starScroll?.addItem(email.value)
-    }).catch((e) => {
-      console.error(e)
-      email.value.isStar = 0;
-    })
+async function changeStar() {
+  if (changingStar.value) return
+  const message = email.value
+  const star = message.isStar ? 0 : 1
+  changingStar.value = true
+  try {
+    await (star ? starAdd(message.emailId) : starCancel(message.emailId))
+    emailStore.updateMessages([message.emailId], row => { row.isStar = star })
+    if (star) {
+      emailStore.addStarEmailId = message.emailId
+      if (!isTrash.value) emailStore.starScroll?.refreshList()
+    } else {
+      emailStore.cancelStarEmailId = message.emailId
+      emailStore.starScroll?.deleteEmail([message.emailId])
+    }
+  } catch {} finally {
+    changingStar.value = false
   }
 }
 
 function handleBack() {
-  if (router.options.history.state.back) {
-    router.back()
-    return
-  }
   if (route.query.folder) return router.replace({name: 'email-folder', params: {folderId: route.query.folder}})
   if (route.query.tag) return router.replace({name: 'email-tag', params: {tagId: route.query.tag}})
-  const routes = { inbox: 'email', sent: 'send', starred: 'star', 'all-mail': 'all-email' }
+  const routes = { inbox: 'email', sent: 'send', starred: 'star', trash: 'trash', 'all-mail': 'all-email' }
   const name = routes[route.params.mailbox] ?? 'email'
   return router.replace({name: router.hasRoute(name) ? name : 'email'})
 }
 
 async function handleDelete() {
   const id = email.value.emailId
-  const global = allMail.value
   try {
-    await ElMessageBox.confirm(t('delEmailConfirm'), {
-      confirmButtonText: t('confirm'), cancelButtonText: t('cancel'), type: 'warning'
-    })
-    await (global ? allEmailDelete(id) : emailDelete(id))
-    emailStore.deleteIds = [id]
-    ElMessage.success(t('delSuccessMsg'))
-    if (email.value.emailId === id) handleBack()
+    const removed = allMail.value
+      ? await changeMail('physics', [id], ids => allEmailDelete(ids[0]), 'delEmailConfirm')
+      : isTrash.value ? await changeMail('trashDelete', [id], trashDelete, 'delEmailConfirm')
+      : await changeMail('move', [id], emailDelete, 'moveToTrashConfirm')
+    if (removed && email.value.emailId === id) handleBack()
   } catch {}
 }
 
-const showFolderDialog = ref(false)
+async function handleRestore() {
+  const id = email.value.emailId
+  try {
+    if (await restoreMail([id]) && email.value.emailId === id) handleBack()
+  } catch {}
+}
+
 const showTagDialog = ref(false)
 const folderList = computed(() => folderStore.folders)
 const tagList = computed(() => tagStore.tags)
@@ -452,16 +461,11 @@ async function organize(operation) {
   }
 }
 
-function handleMoveToFolder(folder) {
+function handleMoveToFolder(folderId) {
   return organize(async id => {
-    await emailStore.moveMessages([id], folder?.folderId ?? null)
-    showFolderDialog.value = false
+    await emailStore.moveMessages([id], folderId)
     ElMessage.success(t('folderUpdated'))
   })
-}
-
-function handleRemoveFolder() {
-  return handleMoveToFolder(null)
 }
 
 function handleToggleTag(tag) {
@@ -477,6 +481,7 @@ function handleAiClassify() {
   return organize(async id => {
     const result = await aiClassifyReq(id)
     emailStore.applyFolder([id], result.folder.folderId)
+    emailStore.mailChange = { action: 'moveToFolder', ids: [id], folderId: result.folder.folderId }
     await folderStore.refreshFolders()
     ElMessage.success(t('aiClassifySuccess'))
   })
@@ -517,6 +522,14 @@ function handleAiTag() {
   }
 }
 
+
+.mail-action {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  display: inline-flex;
+  padding: 0;
+}
 
 .scrollbar {
   height: calc(100% - 38px);

@@ -15,3 +15,7 @@ export function folderDelete(folderId) {
 export function folderList() {
     return http.get('/folder/list')
 }
+
+export function folderSort(folderId, direction) {
+    return http.put('/folder/sort', {folderId, direction})
+}

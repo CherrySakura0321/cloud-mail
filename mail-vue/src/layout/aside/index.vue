@@ -15,7 +15,7 @@
           <Icon icon="hugeicons:mailbox-01" width="20" height="20" />
           <span class="menu-name" style="margin-left: 16px">{{$t('inbox')}}</span>
         </el-menu-item>
-        <el-menu-item @click="router.push({name: 'send'})" index="send" v-perm="'email:send'"
+        <el-menu-item @click="router.push({name: 'send'})" index="send"
                       :class="route.meta.name === 'send' ? 'choose-item' : ''">
           <Icon icon="cil:send" width="20" height="20" />
           <span class="menu-name" style="margin-left: 16px">{{$t('sent')}}</span>
@@ -31,17 +31,41 @@
           <span class="menu-name" style="margin-left: 16px">{{$t('starred')}}</span>
         </el-menu-item>
 
+        <el-menu-item @click="router.push({name: 'trash'})" index="trash"
+                      :class="['trash'].includes(route.meta.name) || route.params.mailbox === 'trash' ? 'choose-item' : ''">
+          <Icon icon="uiw:delete" width="17" height="17" />
+          <span class="menu-name" style="margin-left: 19px">{{$t('trash')}}</span>
+        </el-menu-item>
+
         <!-- Folders section -->
         <div class="section-header">
           <button type="button" class="section-title manage-link" @click="router.push({name: 'folder-manage'})">{{$t('folders')}}</button>
-          <Icon class="section-add-icon" icon="mdi:plus" width="16" height="16" @click="openAddFolder" />
+          <button class="section-action" type="button" :aria-expanded="foldersOpen" :aria-label="t('folders')" @click="foldersOpen = !foldersOpen">
+            <Icon :icon="foldersOpen ? 'ion:chevron-up' : 'ion:chevron-down'" width="16" height="16" />
+          </button>
+          <button v-if="hasPerm('folder:add')" class="section-action" type="button" :aria-label="t('createFolder')"
+                  @click="uiStore.openFolderEditor()">
+            <Icon icon="mdi:plus" width="16" height="16" />
+          </button>
         </div>
-        <el-menu-item v-for="f in folderStore.folders" :key="'folder-'+f.folderId"
-                      @click="router.push({name: 'email-folder', params: {folderId: f.folderId}})"
-                      :class="route.params.folderId == f.folderId ? 'choose-item' : ''">
+        <el-menu-item v-for="(f, index) in foldersOpen ? folderStore.folders : []" :key="'folder-'+f.folderId"
+                      @click="router.push(folderStore.folders.filter(item => item.name === f.name).length === 1 ? folderRoute(f.name) : {name: 'email-folder', params: {folderId: f.folderId}})"
+                      :class="currentFolder?.folderId === f.folderId ? 'choose-item' : ''">
           <Icon :icon="f.icon || 'mdi:folder-outline'" width="20" height="20" />
           <span class="menu-name" style="margin-left: 21px">{{f.name}}</span>
-          <Icon class="item-delete-icon" icon="mdi:close" width="14" height="14" @click.stop="handleDeleteFolder(f)" />
+          <el-dropdown trigger="click" @command="folderCommand(f, $event)">
+            <button class="section-action" type="button" :aria-label="t('folderActions', {name: f.name})" @click.stop>
+              <Icon icon="ion:ellipsis-horizontal" width="18" height="18" />
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="edit">{{t('editFolder')}}</el-dropdown-item>
+                <el-dropdown-item command="up" :disabled="index === 0">{{t('moveUp')}}</el-dropdown-item>
+                <el-dropdown-item command="down" :disabled="index === folderStore.folders.length - 1">{{t('moveDown')}}</el-dropdown-item>
+                <el-dropdown-item command="delete" divided>{{t('delete')}}</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
         </el-menu-item>
 
         <!-- Tags section -->
@@ -98,24 +122,39 @@
       </el-menu>
     </div>
   </el-scrollbar>
+  <el-dialog v-model="editor.open" :title="t(editor.id ? 'editFolder' : 'createFolder')" width="400" append-to-body
+             :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
+    <el-form @submit.prevent="saveFolder">
+      <el-form-item :label="t('folderName')">
+        <el-input v-model="editor.name" :placeholder="t('folderNamePlaceholder')" :readonly="busy" />
+      </el-form-item>
+      <el-form-item :label="t('folderIcon')">
+        <el-input v-model="editor.icon" placeholder="mdi:folder-outline" maxlength="100" :readonly="busy" />
+      </el-form-item>
+      <el-button type="primary" native-type="submit" :loading="busy">{{t('confirm')}}</el-button>
+    </el-form>
+  </el-dialog>
 </template>
 
 <script setup>
 import router from "@/router/index.js";
-import {computed} from "vue";
+import {computed, ref, watch} from 'vue';
 import { useRoute } from "vue-router";
 import {Icon} from "@iconify/vue";
 import {useSettingStore} from "@/store/setting.js";
 import {useFolderStore} from "@/store/folder.js";
 import {useTagStore} from "@/store/tag.js";
-import {folderDelete} from "@/request/folder.js";
+import {folderAdd, folderDelete, folderSort, folderUpdate} from "@/request/folder.js";
 import {tagDelete} from "@/request/tag.js";
 import {ElMessage, ElMessageBox} from 'element-plus';
 import {useI18n} from "vue-i18n";
 import {onMounted} from "vue";
 import {useUiStore} from "@/store/ui.js";
 import {callWriter} from "@/utils/writer-utils.js";
-import { createMailGroup } from '@/utils/mail-group.js';
+import { hasPerm } from '@/perm/perm.js';
+import { folderRoute, useCurrentFolder } from '@/composables/useCurrentFolder.js';
+import { useMailActions } from '@/composables/useMailActions.js';
+import { createTag } from '@/utils/mail-group.js';
 
 const {t} = useI18n();
 const settingStore = useSettingStore();
@@ -123,6 +162,17 @@ const folderStore = useFolderStore();
 const tagStore = useTagStore();
 const uiStore = useUiStore();
 const route = useRoute();
+const currentFolder = useCurrentFolder()
+const { moveMessages } = useMailActions()
+const busy = ref(false)
+const editor = computed(() => uiStore.folderEditor)
+const foldersOpen = computed({
+  get: () => uiStore.foldersOpen ?? true,
+  set: value => { uiStore.foldersOpen = value }
+})
+watch([() => folderStore.loaded, () => route.params.folderName, () => route.params.folderId], ([loaded, name, id]) => {
+  if (loaded && (name || id) && !currentFolder.value) router.replace({ name: 'email' })
+})
 const logoUrl = `${import.meta.env.BASE_URL}mail.png`
 const titleUsesDisplayFont = computed(() => !/\p{Script=Han}/u.test(settingStore.settings.title || ''))
 
@@ -131,11 +181,43 @@ function openCompose() {
 }
 
 onMounted(() => {
-  void Promise.allSettled([folderStore.refreshFolders(), tagStore.refreshTags()])
+  void Promise.allSettled([folderStore.loaded ? null : folderStore.refreshFolders(), tagStore.refreshTags()])
 });
 
-function openAddFolder() {
-  return createMailGroup('folder', t)
+async function saveFolder() {
+  const { id, name, icon, emailIds } = editor.value
+  if (busy.value || !name.trim()) return
+  busy.value = true
+  try {
+    if (id) {
+      await folderUpdate(id, name, icon)
+      if (route.name === 'folder' && currentFolder.value?.folderId === id) {
+        await router.replace({ name: 'email-folder', params: { folderId: id } })
+      }
+    } else {
+      const folder = await folderAdd(name, icon)
+      editor.value.open = false
+      if (emailIds.length) await moveMessages(folder.folderId, emailIds, folder.name)
+    }
+    editor.value.open = false
+    ElMessage.success(t(id ? 'folderUpdated' : 'folderCreated'))
+  } catch {} finally {
+    busy.value = false
+    await folderStore.refreshFolders().catch(() => {})
+  }
+}
+
+async function folderCommand(folder, command) {
+  if (command === 'edit') return uiStore.openFolderEditor(folder)
+  if (command === 'delete') return handleDeleteFolder(folder)
+  if (busy.value) return
+  busy.value = true
+  try {
+    await folderSort(folder.folderId, command)
+    await folderStore.refreshFolders()
+  } catch {} finally {
+    busy.value = false
+  }
 }
 
 async function handleDeleteFolder(f) {
@@ -145,7 +227,7 @@ async function handleDeleteFolder(f) {
       {confirmButtonText: t('confirm'), cancelButtonText: t('cancel'), type: 'warning'}
     );
     await folderDelete(f.folderId);
-    if (String(route.params.folderId ?? route.query.folder) === String(f.folderId)) {
+    if (currentFolder.value?.folderId === f.folderId) {
       await router.replace({ name: 'email' })
     }
     await folderStore.refreshFolders();
@@ -154,7 +236,7 @@ async function handleDeleteFolder(f) {
 }
 
 function openAddTag() {
-  return createMailGroup('tag', t)
+  return createTag(t)
 }
 
 async function handleDeleteTag(tg) {
@@ -368,5 +450,14 @@ async function handleDeleteTag(tg) {
   border-radius: 50%;
   display: inline-block;
   flex-shrink: 0;
+}
+.section-action {
+  background: none;
+  color: inherit;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
 }
 </style>

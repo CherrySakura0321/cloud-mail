@@ -1,12 +1,14 @@
 import { defineStore } from 'pinia'
 import { EmailUnreadEnum } from '@/enums/email-enum.js'
 import { sanitizeEmailHtml } from '@/utils/email-html.js'
-import { emailDetail, emailMoveFolder, emailSetTags } from '@/request/email.js'
+import { emailDetail, emailMove, emailSetTags } from '@/request/email.js'
 import { allEmailDetail } from '@/request/all-email.js'
 
 export const useEmailStore = defineStore('email', {
     state: () => ({
-        deleteIds: 0,
+        mailChange: null,
+        trashScroll: null,
+        mailboxSearches: {},
         starScroll: null,
         emailScroll: null,
         sendScroll: null,
@@ -17,12 +19,20 @@ export const useEmailStore = defineStore('email', {
         searchParams: { text: '', type: 'subject', startDate: '', endDate: '' },
     }),
     actions: {
+        mailboxSearch(key) {
+            const store = this
+            const empty = { text: '', type: 'subject', startDate: '', endDate: '' }
+            return {
+                get searchParams() { return store.mailboxSearches[key] ?? empty },
+                setSearchParams(params) { store.mailboxSearches[key] = { ...this.searchParams, ...params } }
+            }
+        },
         setSearchParams(params) {
             this.searchParams = { ...this.searchParams, ...params }
         },
-        async loadDetail(emailId, allMail = false) {
+        async loadDetail(emailId, allMail = false, mailbox) {
             const token = localStorage.getItem('token')
-            const message = await (allMail ? allEmailDetail(emailId) : emailDetail(emailId))
+            const message = await (allMail ? allEmailDetail(emailId) : emailDetail(emailId, mailbox))
             if (token !== localStorage.getItem('token')) return null
             return {
                 ...message,
@@ -33,13 +43,13 @@ export const useEmailStore = defineStore('email', {
         updateMessages(ids, update) {
             const wanted = new Set(ids)
             const selected = this.contentData.email
-            const visible = [selected, ...[this.emailScroll, this.starScroll, this.sendScroll].flatMap(scroll => scroll?.emailList ?? [])]
+            const visible = [selected, ...[this.emailScroll, this.starScroll, this.sendScroll, this.trashScroll].flatMap(scroll => scroll?.emailList ?? [])]
             for (const message of new Set(visible)) {
                 if (message && wanted.has(message.emailId)) update(message)
             }
         },
-        markListRead(emailId) {
-            this.updateMessages([emailId], message => { message.unread = EmailUnreadEnum.READ })
+        markListRead(emailId, unread = EmailUnreadEnum.READ) {
+            this.updateMessages([emailId], message => { message.unread = unread })
         },
         applyFolder(ids, folderId) {
             this.updateMessages(ids, message => { message.folderId = folderId || null })
@@ -57,8 +67,10 @@ export const useEmailStore = defineStore('email', {
             this.organizationRevision++
         },
         async moveMessages(ids, folderId) {
-            await emailMoveFolder(ids, folderId)
-            this.applyFolder(ids, folderId)
+            const moved = await emailMove(ids, folderId ?? 0)
+            this.applyFolder(moved, folderId)
+            this.mailChange = { action: 'moveToFolder', ids: moved, folderId }
+            return moved
         },
         async changeTags(ids, tags, mode) {
             await emailSetTags(ids, tags.map(tag => tag.tagId), mode)

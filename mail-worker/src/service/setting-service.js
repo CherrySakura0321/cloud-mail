@@ -11,29 +11,32 @@ import verifyRecordService from './verify-record-service';
 import userContext from '../security/user-context';
 import domainUtils, { normalizeDomainList } from '../utils/domain-uitls';
 import { aiEndpoint } from './ai-service';
+import { dbInit } from '../init/init';
 
 const settingService = {
 
 	async refresh(c) {
-		const settingRow = await orm(c).select().from(setting).get();
-		settingRow.resendTokens = JSON.parse(settingRow.resendTokens);
-		settingRow.r2Domain = '';
-		c.set('setting', settingRow);
-		await c.env.kv.put(KvConst.SETTING, JSON.stringify(settingRow));
+		const row = await orm(c).select().from(setting).get();
+		row.resendTokens = JSON.parse(row.resendTokens);
+		row.r2Domain = '';
+		row.version = constant.SETTING_VERSION;
+		await c.env.kv.put(KvConst.SETTING, JSON.stringify(row));
+		return this.load(c, row);
 	},
 
 	async query(c) {
-
-		if (c.get?.('setting')) {
-			return c.get('setting')
+		const current = c.get?.('setting');
+		if (current?.version === constant.SETTING_VERSION) return current;
+		const cached = await c.env.kv.get(KvConst.SETTING, { type: 'json' });
+		if (cached?.version !== constant.SETTING_VERSION) {
+			await dbInit.init(c);
+			return this.refresh(c);
 		}
+		return this.load(c, cached);
+	},
 
-		const setting = await c.env.kv.get(KvConst.SETTING, { type: 'json' });
-
-		if (!setting) {
-			throw new BizError('数据库未初始化 Database not initialized.');
-		}
-
+	load(c, row) {
+		const setting = { ...row };
 		setting.domainList = normalizeDomainList(c.env.domain).map(item => '@' + item);
 
 		let projectLink = c.env.project_link;
@@ -103,6 +106,10 @@ const settingService = {
 	},
 
 	async set(c, params) {
+		const days = params.trashCleanDays;
+		if (days !== undefined && (!Number.isSafeInteger(days) || days < 0 || days > 3650)) {
+			throw new BizError(t('invalidTrashCleanDays'), 400);
+		}
 		const settingData = await this.query(c);
 		if (params.aiApiUrl !== undefined) params.aiApiUrl = params.aiApiUrl ? aiEndpoint(params.aiApiUrl).href : '';
 		if (params.aiApiKey === '******') delete params.aiApiKey;

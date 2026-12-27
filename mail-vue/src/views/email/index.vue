@@ -10,7 +10,8 @@
                :star-cancel="starCancel"
                :email-read="emailRead"
                :show-unread="true"
-               :highlight-text="emailStore.searchParams.text"
+               :show-account-icon="!isFolderView && !isTagView"
+               :search-params="searchParams"
                actionLeft="4px"
                @jump="jumpContent"
                @refresh-success="onRefreshSuccess"
@@ -25,9 +26,10 @@ import {useSettingStore} from "@/store/setting.js";
 import emailScroll from "@/components/email-scroll/index.vue"
 import {emailList, emailDelete, emailLatest, emailRead, emailListByFolder, emailListByTag} from "@/request/email.js";
 import {starAdd, starCancel} from "@/request/star.js";
-import {defineOptions, onBeforeUnmount, onMounted, reactive, ref, watch} from "vue";
+import {computed, defineOptions, onBeforeUnmount, onMounted, reactive, ref, watch} from "vue";
 import router from "@/router/index.js";
 import { useRoute } from 'vue-router'
+import { useCurrentFolder } from '@/composables/useCurrentFolder.js'
 import {
   inboxWs,
   isAutoRefreshEnabled,
@@ -47,8 +49,16 @@ const params = reactive({
 })
 
 const viewName = route.name
-const isFolderView = viewName === 'email-folder'
+const isFolderView = viewName === 'email-folder' || viewName === 'folder'
 const isTagView = viewName === 'email-tag'
+const currentFolder = useCurrentFolder()
+const folderId = computed(() => viewName === 'email-folder' ? route.params.folderId : currentFolder.value?.folderId)
+const tagId = computed(() => route.params.tagId)
+const searchParams = computed(() => {
+  if (isFolderView) return emailStore.mailboxSearch('folder:' + folderId.value).searchParams
+  if (isTagView) return emailStore.mailboxSearch('tag:' + tagId.value).searchParams
+  return emailStore.searchParams
+})
 let pullTimer = null
 
 onMounted(() => {
@@ -74,20 +84,14 @@ onBeforeUnmount(() => {
 })
 
 watch(() => accountStore.currentAccountId, () => {
-  if (route.name === viewName) scroll.value?.refreshList();
+  if (viewName === 'email') scroll.value?.refreshList()
 })
-
-watch(() => [route.name, route.params.folderId, route.params.tagId], () => {
-  if (route.name === viewName) scroll.value?.refreshList();
+watch(folderId, (value, previous) => {
+  if (isFolderView && value && !previous) scroll.value?.refreshList()
 })
-
-watch(
-  () => emailStore.searchParams,
-  () => {
-    if (route.name === viewName) scroll.value?.refreshList()
-  },
-  {deep: true}
-)
+watch(searchParams, () => {
+  if (route.name === viewName) scroll.value?.refreshList()
+})
 
 watch(() => settingStore.settings.autoRefresh, () => {
   if (viewName === 'email') inboxWs.sync()
@@ -98,8 +102,9 @@ function onRefreshSuccess() {
 }
 
 function jumpContent(email) {
-  const query = isFolderView ? { folder: route.params.folderId } : isTagView ? { tag: route.params.tagId } : {}
-  router.push({name: 'content', params: {mailbox: 'inbox', emailId: email.emailId}, query})
+  const query = isFolderView ? { folder: folderId.value } : isTagView ? { tag: tagId.value } : {}
+  const mailbox = isFolderView ? 'folder' : isTagView ? 'tag' : 'inbox'
+  router.push({name: 'content', params: {mailbox, emailId: email.emailId}, query})
 }
 
 // 推送到达：非「全部收取」时忽略其它账号的信。
@@ -169,7 +174,7 @@ async function pullLatest() {
 }
 
 function addStar(email) {
-  emailStore.starScroll?.addItem(email)
+  if (!emailStore.mailboxSearch('star').searchParams.text) emailStore.starScroll?.refreshList()
 }
 
 function cancelStar(email) {
@@ -177,13 +182,14 @@ function cancelStar(email) {
 }
 
 async function getEmailList(emailId, size) {
-  const search = { ...emailStore.searchParams, timeSort: params.timeSort }
-  if (isFolderView) return emailListByFolder(route.params.folderId, emailId, size, search)
-  if (isTagView) return emailListByTag(route.params.tagId, emailId, size, search)
+  const search = { ...searchParams.value, timeSort: params.timeSort }
+  if (isFolderView) return folderId.value
+      ? emailListByFolder(folderId.value, emailId, size, search) : { list: [], total: 0 }
+  if (isTagView) return emailListByTag(tagId.value, emailId, size, search)
 
   const accountId = accountStore.currentAccountId
   const allReceive = accountStore.currentAccount.allReceive
-  const data = await emailList(accountId, allReceive, emailId, params.timeSort, size, 0, 0, search)
+  const data = await emailList({ accountId, allReceive, emailId, timeSort: params.timeSort, size, type: 0, folderId: 0, full: 0 }, search)
   data.latestEmail.reqAccountId = accountId
   data.latestEmail.allReceive = allReceive
   return data

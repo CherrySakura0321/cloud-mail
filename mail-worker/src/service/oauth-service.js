@@ -1,12 +1,15 @@
 import BizError from "../error/biz-error";
 import orm from "../entity/orm";
 import {oauth} from "../entity/oauth";
-import { eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
+import JwtUtils from '../utils/jwt-utils';
 import userService from "./user-service";
 import loginService from "./login-service";
 import cryptoUtils from "../utils/crypto-utils";
 import settingService from "./setting-service";
 import {t} from '../i18n/i18n';
+
+const switches = { linuxdo: 'linuxdoSwitch', github: 'githubSwitch', google: 'googleSwitch' };
 
 const oauthService = {
 
@@ -14,22 +17,21 @@ const oauthService = {
 
 		const { email, oauthUserId, code } = params;
 
-		const oauthRow = await this.getById(c, oauthUserId);
-
-		let userRow = await userService.selectByIdIncludeDel(c, oauthRow.userId);
-
-		if (userRow) {
-			throw new BizError('用户已绑定有邮箱')
+		const ticket = typeof oauthUserId === 'string' && oauthUserId.length <= 1024
+			? await JwtUtils.verifyToken(c, oauthUserId) : null;
+		if (ticket?.scope !== 'oauth-bind' || !Number.isSafeInteger(ticket.bindingId)) {
+			throw new BizError(t('authExpired'), 401);
 		}
+		const oauthRow = await orm(c).select().from(oauth)
+			.where(and(eq(oauth.oauthId, ticket.bindingId), eq(oauth.userId, 0))).get();
+		if (!oauthRow) throw new BizError(t('authExpired'), 401);
+		this.assertEnabled(await settingService.query(c), switches[oauthRow.platform]);
 
-		await loginService.register(c, { email, password: cryptoUtils.genRandomPwd(), code }, true);
+		const { userId } = await loginService.register(c, { email, password: cryptoUtils.genRandomPwd(), code }, oauthRow);
 
-		userRow = await userService.selectByEmail(c, email);
-
-		orm(c).update(oauth).set({ userId: userRow.userId }).where(eq(oauth.oauthUserId, oauthUserId)).run();
 		const jwtToken = await loginService.login(c, { email, password: null }, true);
 
-		return { userInfo: oauthRow, token: jwtToken}
+		return { userInfo: { ...oauthRow, userId }, token: jwtToken };
 	},
 
 	async linuxDoLogin(c, params) {
@@ -185,7 +187,8 @@ const oauthService = {
 		const userRow = await userService.selectByIdIncludeDel(c, oauthRow.userId);
 
 		if (!userRow) {
-			return { userInfo: oauthRow, token: null };
+			const ticket = await JwtUtils.generateToken(c, { scope: 'oauth-bind', bindingId: oauthRow.oauthId }, 600);
+			return { userInfo: { ...oauthRow, oauthUserId: ticket }, token: null };
 		}
 
 		const JwtToken = await loginService.login(c, { email: userRow.email, password: null }, true);
@@ -193,25 +196,25 @@ const oauthService = {
 	},
 
 	async saveUser(c, userInfo) {
-
-		const userInfoRow = await this.getById(c, userInfo.oauthUserId);
-
-		if (!userInfoRow) {
-			return await orm(c).insert(oauth).values(userInfo).returning().get();
-		} else {
-			return await orm(c).update(oauth).set(userInfo).where(eq(oauth.oauthUserId, userInfo.oauthUserId)).returning().get();
-		}
-
+		const { oauthUserId, platform, ...profile } = userInfo;
+		const db = orm(c);
+		const identity = and(eq(oauth.oauthUserId, oauthUserId), eq(oauth.platform, platform));
+		const sameProvider = db.select({ id: oauth.oauthId }).from(oauth).where(identity)
+			.orderBy(desc(oauth.userId), oauth.oauthId).limit(1);
+		const [, bound, updated] = await db.batch([
+			db.insert(oauth).select(sql`SELECT NULL, ${oauthUserId}, NULL, NULL, NULL, NULL, NULL, NULL,
+				CURRENT_TIMESTAMP, ${platform}, 0 WHERE NOT EXISTS (SELECT 1 FROM oauth WHERE ${identity})`),
+			db.selectDistinct({ userId: oauth.userId }).from(oauth).where(and(identity, ne(oauth.userId, 0))).limit(2),
+			db.update(oauth).set(profile).where(eq(oauth.oauthId, sql`(${sameProvider})`)).returning()
+		]);
+		if (bound.length > 1 || !updated.length) throw new BizError(t('authExpired'), 401);
+		return updated[0];
 	},
 
 	assertEnabled(setting, switchKey) {
 		if (setting[switchKey] !== 0) {
 			throw new BizError(t('oauthDisabled'));
 		}
-	},
-
-	async getById(c, oauthUserId) {
-		return await orm(c).select().from(oauth).where(eq(oauth.oauthUserId, oauthUserId)).get();
 	},
 
 	async deleteByUserId(c, userId) {

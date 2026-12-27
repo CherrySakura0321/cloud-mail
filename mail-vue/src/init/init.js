@@ -1,6 +1,7 @@
 import {useUserStore} from "@/store/user.js";
 import {useSettingStore} from "@/store/setting.js";
 import {useAccountStore} from "@/store/account.js";
+import {useFolderStore} from '@/store/folder.js'
 import {loginUserInfo} from "@/request/my.js";
 import {syncPermissionRoutes} from "@/perm/perm.js";
 import router from "@/router";
@@ -11,8 +12,6 @@ export async function init() {
     document.title = '\u200B'
 
     const settingStore = useSettingStore();
-    const userStore = useUserStore();
-    const accountStore = useAccountStore();
 
     const token = localStorage.getItem('token');
     localStorage.removeItem('email');
@@ -24,32 +23,23 @@ export async function init() {
 
     i18n.global.locale.value = settingStore.lang
 
-    let setting = null;
+    const [setting] = await Promise.all([
+        websiteConfig(),
+        token ? initUser().catch(error => console.error(error)) : null
+    ])
+    settingStore.settings = setting
+    settingStore.domainList = setting.domainList
+    document.title = setting.title
+}
 
-    if (token) {
-        const userPromise = loginUserInfo().catch(e => {
-            console.error(e);
-            return null;
-        });
-
-        const [s, user] = await Promise.all([websiteConfig(), userPromise]);
-        setting = s;
-        settingStore.settings = setting;
-        settingStore.domainList = setting.domainList;
-        document.title = setting.title;
-
-        if (user) {
-            accountStore.currentAccountId = user.account.accountId;
-            accountStore.currentAccount = user.account;
-            userStore.user = user;
-
-            syncPermissionRoutes(router, user.permKeys);
-        }
-
-    } else {
-        setting = await websiteConfig();
-        settingStore.settings = setting;
-        settingStore.domainList = setting.domainList;
-        document.title = setting.title;
-    }
+export async function initUser() {
+    const token = localStorage.getItem('token')
+    const accountStore = useAccountStore()
+    const user = await loginUserInfo()
+    if (token !== localStorage.getItem('token')) return
+    accountStore.currentAccountId = user.account.accountId
+    accountStore.currentAccount = user.account
+    useUserStore().user = user
+    syncPermissionRoutes(router, user.permKeys)
+    void useFolderStore().refreshFolders().catch(() => {})
 }

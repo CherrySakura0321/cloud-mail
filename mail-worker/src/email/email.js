@@ -1,3 +1,4 @@
+import { errorDetails } from '../error/error-details';
 import PostalMime from 'postal-mime';
 import emailService from '../service/email-service';
 import accountService from '../service/account-service';
@@ -46,8 +47,9 @@ export async function email(message, env, ctx) {
 		}
 
 		const email = await PostalMime.parse(message.raw);
+		const fromAddress = email.from?.address || message.from || '';
 
-		const blockFlag = checkBlock(blackSubject, blackContent, blackFrom, email);
+		const blockFlag = checkBlock(blackSubject, blackContent, blackFrom, email, fromAddress);
 
 		if (blockFlag) {
 			message.setReject('Message rejected');
@@ -71,19 +73,23 @@ export async function email(message, env, ctx) {
 		let userRow = {}
 
 		if (account) {
-			 userRow = await userService.selectByIdIncludeDel({ env: env }, account.userId);
+			userRow = await userService.selectByIdIncludeDel({ env }, account.userId);
+			if (!userRow) {
+				message.setReject('Recipient not found');
+				return;
+			}
 		}
 
 		if (account && userRow.email !== env.admin) {
 
-			let { banEmail, availDomain } = await roleService.selectByUserId({ env: env }, account.userId);
+			const role = await roleService.selectByUserId({ env }, account.userId);
 
-			if (!roleService.hasAvailDomainPerm(availDomain, message.to)) {
+			if (!role || !roleService.hasAvailDomainPerm(role.availDomain, message.to)) {
 				message.setReject('The recipient is not authorized to use this domain.');
 				return;
 			}
 
-			if(roleService.isBanEmail(banEmail, email.from.address)) {
+			if (roleService.isBanEmail(role.banEmail, fromAddress)) {
 				message.setReject('The recipient is disabled from receiving emails.');
 				return;
 			}
@@ -97,7 +103,6 @@ export async function email(message, env, ctx) {
 
 		const toName = email.to.find(item => item.address === message.to)?.name || '';
 		const code = await aiService.extractCode({ env }, email, { aiCode, aiCodeFilter });
-		const fromAddress = email.from?.address || '';
 
 		const params = {
 			toEmail: message.to,
@@ -147,7 +152,7 @@ export async function email(message, env, ctx) {
 				await attService.addAtt({ env }, attachments);
 			}
 		} catch (e) {
-			console.error(e);
+			console.error({ operation: 'attachment.insert', ...errorDetails(e) });
 		}
 
 		emailRow = await emailService.completeReceive({ env }, account ? emailConst.status.RECEIVE : emailConst.status.NOONE, emailRow.emailId);
@@ -187,7 +192,7 @@ export async function email(message, env, ctx) {
 				try {
 					await message.forward(email);
 				} catch (e) {
-					console.error(`转发邮箱 ${email} 失败：`, e);
+					console.error({ operation: 'email.forward', ...errorDetails(e) });
 				}
 
 			}));
@@ -200,12 +205,12 @@ export async function email(message, env, ctx) {
 		}
 
 	} catch (e) {
-		console.error('邮件接收异常: ', e);
+		console.error({ operation: 'email.receive', ...errorDetails(e) });
 		throw e
 	}
 }
 
-function checkBlock(blackSubjectStr, blackContentStr, blackFromStr, email) {
+function checkBlock(blackSubjectStr, blackContentStr, blackFromStr, email, fromAddress) {
 
 	const blackFromList = blackFromStr ? blackFromStr.split(',') : []
 	const blackContentList = blackContentStr ? blackContentStr.split(',') : []
@@ -224,7 +229,7 @@ function checkBlock(blackSubjectStr, blackContentStr, blackFromStr, email) {
 	}
 
 	for (const blackFrom of blackFromList) {
-		if (email.from.address === blackFrom || emailUtils.getDomain(email.from.address) === blackFrom) {
+		if (fromAddress === blackFrom || emailUtils.getDomain(fromAddress) === blackFrom) {
 			return true
 		}
 	}

@@ -103,6 +103,32 @@ try {
     assert.equal(sqlite.prepare('SELECT count(*) AS total FROM email_tag WHERE tag_id = 1').get().total, 0);
     console.log('PASS row context menu and batch tag removal');
 
+    await page.getByText('Second fixture', { exact: true }).click({ button: 'right' });
+    await page.getByText('Move to Trash', { exact: true }).click();
+    await page.getByText('Second fixture', { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(sqlite.prepare('SELECT is_del FROM email WHERE email_id = 2').get().is_del, 2);
+    await page.locator('.el-menu-item').getByText('Trash', { exact: true }).click();
+    await page.getByText('Second fixture', { exact: true }).click();
+    await page.waitForURL(/\/trash\/messages\/2/);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.getByText('Second body', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Restore message', exact: true }).click();
+    await page.waitForURL(/\/trash$/);
+    assert.deepEqual({ ...sqlite.prepare('SELECT is_del, folder_id FROM email WHERE email_id = 2').get() }, {
+        is_del: 0, folder_id: 1
+    });
+    console.log('PASS trash from context menu, direct trash detail, and restoration to original folder');
+
+    await page.goto(base + '/folder-manage', { waitUntil: 'domcontentloaded' });
+    await page.locator('.folder-manage').getByRole('button', { name: 'New Folder' }).click();
+    const folderEditor = page.getByRole('dialog');
+    await folderEditor.getByRole('textbox').first().fill('Created in browser');
+    await folderEditor.getByPlaceholder('mdi:folder-outline').fill('mdi:archive');
+    await folderEditor.getByRole('button', { name: 'Confirm', exact: true }).click();
+    await page.locator('.folder-manage').getByText('Created in browser', { exact: true }).waitFor();
+    assert.equal(sqlite.prepare("SELECT icon FROM folder WHERE name = 'Created in browser'").get().icon, 'mdi:archive');
+    console.log('PASS shared folder editor and icon persistence');
+
     await page.goto(base + '/analysis', { waitUntil: 'domcontentloaded' });
     await page.getByRole('tab', { name: 'Email Report' }).click();
     await page.getByRole('button', { name: 'Refresh', exact: true }).waitFor();

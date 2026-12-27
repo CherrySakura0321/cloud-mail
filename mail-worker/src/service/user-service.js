@@ -2,6 +2,9 @@ import BizError from '../error/biz-error';
 import accountService from './account-service';
 import orm from '../entity/orm';
 import user from '../entity/user';
+import account from '../entity/account';
+import { star } from '../entity/star';
+import { idValues, mailIds } from '../utils/mail-ids';
 import { normalizeDomainList } from '../utils/domain-uitls';
 import { and, asc, count, desc, eq, inArray, lt, sql } from 'drizzle-orm';
 import role from '../entity/role';
@@ -21,7 +24,6 @@ import reqUtils from '../utils/req-utils';
 import {oauth} from "../entity/oauth";
 import oauthService from "./oauth-service";
 import settingService from './setting-service';
-import starService from './star-service';
 import userContext from '../security/user-context';
 
 // Both registration and administrator recovery use the same owner-guarded mailbox write.
@@ -104,11 +106,6 @@ const userService = {
 			.get();
 	},
 
-	async insert(c, params) {
-		const { userId } = await orm(c).insert(user).values({ ...params }).returning().get();
-		return userId;
-	},
-
 	selectByEmailIncludeDel(c, email) {
 		return orm(c).select().from(user).where(sql`${user.email} COLLATE NOCASE = ${email}`).get();
 	},
@@ -136,13 +133,15 @@ const userService = {
 		await c.env.kv.delete(KvConst.AUTH_INFO + userId)
 	},
 
-	async physicsDelete(c, params) {
-		let { userIds } = params;
-		userIds = userIds.split(',').map(Number);
-		await starService.removeByUserIds(c, userIds);
-		await accountService.physicsDeleteByUserIds(c, userIds);
-		await oauthService.deleteByUserIds(c, userIds);
-		await orm(c).delete(user).where(inArray(user.userId, userIds)).run();
+	async physicsDelete(c, { userIds }) {
+		const ids = mailIds(userIds, { limit: Infinity });
+		const db = orm(c);
+		await emailService.physicsDeleteUserIds(c, ids, [
+			db.delete(star).where(inArray(star.userId, idValues(ids))),
+			db.delete(oauth).where(inArray(oauth.userId, idValues(ids))),
+			db.delete(account).where(inArray(account.userId, idValues(ids))),
+			db.delete(user).where(inArray(user.userId, idValues(ids)))
+		]);
 	},
 
 	async list(c, params) {
@@ -376,8 +375,7 @@ const userService = {
 		const role = await roleService.selectDefaultRole(c);
 		if (!role) throw new BizError(t('roleNotExist'));
 		try {
-			const userId = await this.provision(c, { email, password, type: role.roleId, mode: 'bootstrap' });
-			await this.updateUserInfo(c, userId, true);
+			await this.provision(c, { email, password, type: role.roleId, mode: 'bootstrap' });
 		} catch (error) {
 			if (error.code !== 409 || !await this.selectByEmail(c, email)) throw error;
 		}
@@ -395,11 +393,10 @@ const userService = {
 		const role = type === undefined ? await roleService.selectDefaultRole(c) : await roleService.selectById(c, type);
 		if (!role) throw new BizError(t('roleNotExist'));
 
-		const userId = await this.provision(c, { email, password, type: role.roleId, mode: 'admin' });
-		await this.updateUserInfo(c, userId, true);
+		await this.provision(c, { email, password, type: role.roleId, mode: 'admin' });
 	},
 
-	async provision(c, { email, password, type, regKeyId = 0, mode = 'register' }) {
+	async provision(c, { email, password, type, regKeyId = 0, mode = 'register', binding = null }) {
 		const db = c.env.db;
 		const reservedForAdmin = c.env.admin && email.toLowerCase() === c.env.admin.toLowerCase();
 		if (reservedForAdmin && mode !== 'bootstrap') throw new BizError(t('isRegAccount'), 409);
@@ -421,24 +418,36 @@ const userService = {
 
 		const { hash, salt } = await cryptoUtils.hashPassword(password);
 		const name = emailUtils.getName(email);
+		const ip = c.req ? reqUtils.getIp(c) : 'Unknown';
+		const { os, browser, device } = c.req ? reqUtils.getUserAgent(c) : { os: '', browser: '', device: 'Desktop' };
 		const userWrite = current
-			? db.prepare(`UPDATE user SET password = ?, salt = ?, type = ?, is_del = ${isDel.NORMAL}, session_version = session_version + 1
+			? db.prepare(`UPDATE user SET password = ?, salt = ?, type = ?, is_del = ${isDel.NORMAL}, session_version = session_version + 1,
+				active_ip = ?, active_time = CURRENT_TIMESTAMP, os = ?, browser = ?, device = ?
 				WHERE user_id = ? AND is_del = ${isDel.DELETE} AND password = ? AND salt = ? AND status = ?
 				AND EXISTS (SELECT 1 FROM role WHERE role_id = ?)
 				AND NOT EXISTS (SELECT 1 FROM account WHERE email COLLATE NOCASE = ? AND user_id <> ?)
-				RETURNING user_id`).bind(hash, salt, type, current.userId, current.password, current.salt, current.status, type, email, current.userId)
-			: db.prepare(`INSERT INTO user (email, password, salt, type, reg_key_id)
-				SELECT ?, ?, ?, ?, ?
+				RETURNING user_id`).bind(hash, salt, type, ip, os, browser, device, current.userId, current.password, current.salt, current.status, type, email, current.userId)
+			: db.prepare(`INSERT INTO user (email, password, salt, type, reg_key_id, create_ip, active_ip, active_time, os, browser, device)
+				SELECT ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?
 				WHERE EXISTS (SELECT 1 FROM role WHERE role_id = ?)
 				AND NOT EXISTS (SELECT 1 FROM account WHERE email COLLATE NOCASE = ?)
 				AND NOT EXISTS (SELECT 1 FROM user WHERE email COLLATE NOCASE = ?)
-				ON CONFLICT DO NOTHING RETURNING user_id`).bind(email, hash, salt, type, regKeyId, type, email, email);
+				AND (? IS NULL OR EXISTS (SELECT 1 FROM oauth WHERE oauth_id = ? AND user_id = 0))
+				ON CONFLICT DO NOTHING RETURNING user_id`)
+				.bind(email, hash, salt, type, regKeyId, ip, ip, os, browser, device, type, email, email,
+					binding?.oauthId ?? null, binding?.oauthId ?? null);
 
-		// The new salt selects only the owner inserted or reactivated by this batch.
-		const [written, account] = await db.batch([
-			userWrite,
-			restorePrimaryMailbox(db, name, 'email COLLATE NOCASE = ? AND salt = ? AND is_del = 0', [email, salt])
-		]);
+		// A new salt identifies the account written by this transaction, including reactivation.
+		const statements = [userWrite,
+			restorePrimaryMailbox(db, name, 'email COLLATE NOCASE = ? AND salt = ? AND is_del = 0', [email, salt])];
+		if (binding) {
+			statements.push(db.prepare(`UPDATE oauth SET user_id = (
+				SELECT user_id FROM user WHERE email COLLATE NOCASE = ? AND salt = ?
+			) WHERE oauth_id = ? AND user_id = 0
+				AND EXISTS (SELECT 1 FROM user WHERE email COLLATE NOCASE = ? AND salt = ?)
+			`).bind(email, salt, binding.oauthId, email, salt));
+		}
+		const [written, account] = await db.batch(statements);
 		if (!written.results.length || !account.results.length) throw new BizError(t('isRegAccount'), 409);
 		return written.results[0].user_id;
 	},
@@ -474,7 +483,7 @@ const userService = {
 		];
 		if (type) {
 			for (const table of ['email', 'account']) {
-				statements.push(db.prepare(`UPDATE ${table} SET is_del = ${isDel.NORMAL} WHERE ${query}`).bind(...values));
+				statements.push(db.prepare(`UPDATE ${table} SET is_del = ${isDel.NORMAL} WHERE ${query} AND is_del = ${isDel.DELETE}`).bind(...values));
 			}
 		}
 		const [{ results }] = await db.batch(statements);

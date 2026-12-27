@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
-import { dbInit } from './fixture.mjs';
+import './fixture.mjs';
+import { seedAiPermissions } from '../src/init/permissions.js';
+import cryptoUtils from '../src/utils/crypto-utils.js';
 
 const require = createRequire(import.meta.url);
-const { Miniflare } = createRequire(require.resolve('wrangler/package.json'))('miniflare');
+const { Miniflare, convertV4MiniflareOptions } = createRequire(require.resolve('wrangler/package.json'))('miniflare');
 const scriptPath = resolve(process.argv[2]);
+const forkRef = process.argv[3] || '9af213b';
+const upstreamRef = process.argv[4] || 'c2115a4';
 const jwtSecret = 'isolated-local-d1-test';
 const worker = name => ({
     name, scriptPath, modules: true, modulesRoot: dirname(scriptPath),
@@ -14,55 +19,97 @@ const worker = name => ({
     bindings: { jwt_secret: jwtSecret, admin: 'admin@example.test', domain: ['example.test'] }
 });
 
-const runtime = new Miniflare({
+const options = {
     host: '127.0.0.1', port: 0, telemetry: { enabled: false },
-    workers: [worker('fresh'), worker('legacy')]
-});
+    workers: [worker('fresh'), worker('fork'), worker('upstream')]
+};
+const runtime = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
+
+// Run the original DDL in the local bindings, leaving historical application
+// services out of the fixture. The rebuilt Worker owns every upgrade request.
+async function installSnapshot(ref, db) {
+    const source = execFileSync('git', ['show', ref + ':mail-worker/src/init/init.js'], { encoding: 'utf8' })
+        .replace(/^import .*$/gm, '').replace(/^export \{ dbInit \};$/m, '');
+    const init = new Function('settingService', 'userService', 'seedAiPermissions', source + '\nreturn dbInit;');
+    const service = init({ refresh() {} }, { initAdmin() {} }, seedAiPermissions);
+    await service.init({ env: { db, jwt_secret: jwtSecret }, req: { param: () => jwtSecret }, text: value => value });
+}
+
+async function request(endpoint, path, method = 'GET', body, token) {
+    const headers = token ? { Authorization: token } : {};
+    if (body) headers['Content-Type'] = 'application/json';
+    const response = await endpoint.fetch('http://fixture.test/api' + path, {
+        method, headers, body: body && JSON.stringify(body)
+    });
+    return response.json();
+}
+
 try {
     const freshDb = await runtime.getD1Database('db', 'fresh');
-    const legacyDb = await runtime.getD1Database('db', 'legacy');
-    await dbInit.intDB({ env: { db: legacyDb } });
-    await legacyDb.batch([
-        legacyDb.prepare('ALTER TABLE setting RENAME COLUMN auto_refresh TO auto_refresh_time'),
-        legacyDb.prepare("ALTER TABLE setting ADD COLUMN ai_api_url TEXT NOT NULL DEFAULT 'https://fixture.example.test'"),
-        legacyDb.prepare('ALTER TABLE email ADD COLUMN folder_id INTEGER DEFAULT NULL'),
-        legacyDb.prepare('CREATE TABLE folder (folder_id INTEGER PRIMARY KEY, user_id INTEGER, name TEXT, icon TEXT, sort INTEGER, create_time TEXT)'),
-        legacyDb.prepare("INSERT INTO folder VALUES (17, 1, 'Existing folder', 'mdi:star', 3, '2020-01-01')"),
-        legacyDb.prepare("INSERT INTO email (email_id, user_id, account_id, subject, folder_id) VALUES (20, 1, 1, 'Existing email', 17)")
-    ]);
-    for (const [name, db] of [['fresh', freshDb], ['legacy', legacyDb]]) {
+    const forkDb = await runtime.getD1Database('db', 'fork');
+    const upstreamDb = await runtime.getD1Database('db', 'upstream');
+    const legacyUser = { email: 'legacy@example.test', password: 'fixture-password' };
+    const { hash, salt } = await cryptoUtils.hashPassword(legacyUser.password);
+    for (const [name, db, ref] of [['fork', forkDb, forkRef], ['upstream', upstreamDb, upstreamRef]]) {
+        await installSnapshot(ref, db);
+        await db.batch([
+            db.prepare("INSERT INTO user (user_id, type, email, password, salt) VALUES (1, 1, ?, ?, ?)")
+                .bind(legacyUser.email, hash, salt),
+            db.prepare("INSERT INTO account (account_id, user_id, email) VALUES (1, 1, ?)").bind(legacyUser.email),
+            db.prepare("INSERT INTO folder (folder_id, user_id, name) VALUES (17, 1, 'Existing folder')"),
+            db.prepare("INSERT INTO email (email_id, user_id, account_id, subject, folder_id) VALUES (20, 1, 1, 'Existing email', 17)"),
+            db.prepare("INSERT INTO email (email_id, user_id, account_id, subject, folder_id) VALUES (21, 1, 1, 'Unfiled', ?)")
+                .bind(name === 'fork' ? null : 0),
+            db.prepare(name === 'fork' ? "UPDATE folder SET icon = 'mdi:star' WHERE folder_id = 17"
+                : "UPDATE email SET is_del = 2, trash_time = '2020-01-01' WHERE email_id = 20")
+        ]);
+        if (name === 'fork') await db.batch([
+            db.prepare("INSERT INTO tag (tag_id, user_id, name) VALUES (8, 1, 'Existing tag')"),
+            db.prepare("INSERT INTO email_tag (tag_id, email_id) VALUES (8, 20)")
+        ]);
+    }
+    for (const [name, db] of [['fresh', freshDb], ['fork', forkDb], ['upstream', upstreamDb]]) {
         const endpoint = await runtime.getWorker(name);
+        assert.equal((await request(endpoint, '/setting/websiteConfig')).code, 200);
         for (let attempt = 0; attempt < 2; attempt++) {
             const response = await endpoint.fetch('http://fixture.test/api/init/' + jwtSecret);
             assert.equal(response.status, 200);
             assert.equal(await response.text(), 'success');
         }
         assert.equal(await db.prepare("SELECT count(*) FROM perm WHERE perm_key LIKE 'ai:%'").first('count(*)'), 5);
+        if (name !== 'fresh') {
+            const login = await request(endpoint, '/login', 'POST', legacyUser);
+            assert.equal(login.code, 200, login.message);
+            const token = login.data.token;
+            if (name === 'upstream') {
+                const trash = await request(endpoint, '/email/list?folder=trash&full=0', 'GET', null, token);
+                assert.equal(trash.data.list[0].emailId, 20);
+                assert.equal((await request(endpoint, '/email/restore', 'PUT', { emailIds: [20] }, token)).code, 200);
+            }
+            const list = await request(endpoint, '/email/list?folderId=17&full=0', 'GET', null, token);
+            assert.equal(list.data.list[0].emailId, 20);
+            const inbox = await request(endpoint, '/email/list?accountId=1&full=0', 'GET', null, token);
+            assert.deepEqual(inbox.data.list.map(row => row.emailId), [21]);
+        }
     }
-    assert.equal(await legacyDb.prepare('SELECT icon FROM folder WHERE folder_id = 17').first('icon'), 'mdi:star');
-    assert.equal(await legacyDb.prepare('SELECT folder_id FROM email WHERE email_id = 20').first('folder_id'), 17);
-    console.log('PASS bundled Worker on isolated local D1, clean install and partial legacy schema initialized twice');
+    assert.equal(await forkDb.prepare('SELECT icon FROM folder WHERE folder_id = 17').first('icon'), 'mdi:star');
+    assert.equal(await forkDb.prepare('SELECT tag_id FROM email_tag WHERE email_id = 20').first('tag_id'), 8);
+    console.log('PASS bundled Worker on local D1, clean install and data-preserving repeat upgrades from both snapshots');
 
     const endpoint = await runtime.getWorker('fresh');
-    async function request(path, method = 'GET', body, token) {
-        const headers = token ? { Authorization: token } : {};
-        const response = await endpoint.fetch('http://fixture.test/api' + path, {
-            method, headers, body: body && JSON.stringify(body)
-        });
-        return response.json();
-    }
+    const freshRequest = (path, method, body, token) => request(endpoint, path, method, body, token);
     const account = { email: 'one@example.test', password: 'fixture-password' };
-    assert.equal((await request('/register', 'POST', account)).code, 200);
-    const { data: { token } } = await request('/login', 'POST', account);
+    assert.equal((await freshRequest('/register', 'POST', account)).code, 200);
+    const { data: { token } } = await freshRequest('/login', 'POST', account);
     await freshDb.batch([
         freshDb.prepare("INSERT INTO email (email_id, user_id, account_id, subject) VALUES (1, 1, 1, 'Own'), (2, 2, 2, 'Other')")
     ]);
-    const { data: { tagId } } = await request('/tag/add', 'POST', { name: 'Local D1' }, token);
-    const rejected = await request('/email/set-tags', 'PUT', { emailIds: [1, 2], tagIds: [tagId], mode: 'add' }, token);
+    const { data: { tagId } } = await freshRequest('/tag/add', 'POST', { name: 'Local D1' }, token);
+    const rejected = await freshRequest('/email/set-tags', 'PUT', { emailIds: [1, 2], tagIds: [tagId], mode: 'add' }, token);
     assert.equal(rejected.code, 404);
-    assert.equal((await request('/email/list-by-tag?tagId=' + tagId, 'GET', null, token)).data.total, 0);
-    assert.equal((await request('/email/set-tags', 'PUT', { emailIds: [1], tagIds: [tagId], mode: 'add' }, token)).code, 200);
-    assert.equal((await request('/email/list-by-tag?tagId=' + tagId, 'GET', null, token)).data.total, 1);
+    assert.equal((await freshRequest('/email/list-by-tag?tagId=' + tagId, 'GET', null, token)).data.total, 0);
+    assert.equal((await freshRequest('/email/set-tags', 'PUT', { emailIds: [1], tagIds: [tagId], mode: 'add' }, token)).code, 200);
+    assert.equal((await freshRequest('/email/list-by-tag?tagId=' + tagId, 'GET', null, token)).data.total, 1);
     console.log('PASS local D1 login, mixed-owner batch rejection and tag list readback');
 } finally {
     await runtime.dispose();

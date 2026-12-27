@@ -3,6 +3,7 @@ import constant from '../const/constant';
 import KvConst from '../const/kv-const';
 import dayjs from 'dayjs';
 import userService from '../service/user-service';
+import settingService from '../service/setting-service';
 import permService from '../service/perm-service';
 import { t } from '../i18n/i18n'
 import app from '../hono/hono';
@@ -16,12 +17,13 @@ const publicPaths = new Set([
 	'/public/genToken',
 	'/test',
 ]);
-const publicGroups = ['/oss', '/init', '/telegram', '/oauth'];
+const publicGroups = ['/oss', '/telegram', '/oauth'];
 
 const permissions = {
-	'email:delete': ['/email/delete'],
+	'email:delete': ['/email/delete', '/email/trashDelete'],
 	'email:send': ['/email/send'],
 	'account:add': ['/account/add'],
+	'folder:add': ['/folder/add'],
 	'account:query': ['/account/list'],
 	'account:delete': ['/account/delete'],
 	'my:delete': ['/my/delete'],
@@ -55,6 +57,8 @@ const routePermissions = new Map(
 
 app.use('*', async (c, next) => {
 	const path = c.req.path;
+	if (path.startsWith('/init/')) return next();
+	await settingService.query(c);
 	if (publicPaths.has(path) || publicGroups.some(prefix => path.startsWith(prefix + '/'))) {
 		return next();
 	}

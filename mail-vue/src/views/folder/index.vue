@@ -2,18 +2,25 @@
   <div class="folder-manage">
     <div class="manage-header">
       <span class="title">{{$t('folderManage')}}</span>
-      <el-button type="primary" size="small" @click="openAdd">
+      <el-button v-if="hasPerm('folder:add')" type="primary" size="small" @click="uiStore.openFolderEditor()">
         <Icon icon="mdi:plus" width="16" height="16" />
         {{$t('createFolder')}}
       </el-button>
     </div>
     <el-scrollbar class="scroll">
       <div class="folder-list">
-        <div v-for="item in folderStore.folders" :key="item.folderId" class="folder-item">
+        <div v-for="(item, index) in folderStore.folders" :key="item.folderId" class="folder-item">
           <Icon :icon="item.icon || 'mdi:folder-outline'" width="20" height="20" />
           <span class="folder-name">{{item.name}}</span>
           <div class="folder-actions">
-            <Icon icon="mdi:pencil-outline" width="16" height="16" @click="openEdit(item)" />
+            <button type="button" :disabled="!index || saving" :aria-label="$t('moveUp')" @click="sort(item, 'up')">
+              <Icon icon="ion:chevron-up" width="17" height="17" />
+            </button>
+            <button type="button" :disabled="index === folderStore.folders.length - 1 || saving"
+                    :aria-label="$t('moveDown')" @click="sort(item, 'down')">
+              <Icon icon="ion:chevron-down" width="17" height="17" />
+            </button>
+            <Icon icon="mdi:pencil-outline" width="16" height="16" @click="uiStore.openFolderEditor(item)" />
             <Icon icon="mdi:delete-outline" width="16" height="16" @click="handleDelete(item)" />
           </div>
         </div>
@@ -23,17 +30,6 @@
       </div>
     </el-scrollbar>
 
-    <el-dialog v-model="dialogVisible" :title="isEdit ? $t('editFolder') : $t('createFolder')" width="400">
-      <el-form>
-        <el-form-item :label="$t('folderName')">
-          <el-input v-model="form.name" :placeholder="$t('folderNamePlaceholder')" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="dialogVisible = false">{{$t('cancel')}}</el-button>
-        <el-button type="primary" @click="handleSubmit">{{$t('confirm')}}</el-button>
-      </template>
-    </el-dialog>
   </div>
 </template>
 
@@ -41,43 +37,30 @@
 import { ref, onMounted } from 'vue'
 import { Icon } from '@iconify/vue'
 import { useFolderStore } from '@/store/folder.js'
-import { folderAdd, folderUpdate, folderDelete } from '@/request/folder.js'
+import { folderDelete, folderSort } from '@/request/folder.js'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
+import { hasPerm } from '@/perm/perm.js'
+import { useUiStore } from '@/store/ui.js'
 
 const { t } = useI18n()
 const folderStore = useFolderStore()
-const dialogVisible = ref(false)
-const isEdit = ref(false)
-const form = ref({ folderId: null, name: '' })
+const uiStore = useUiStore()
+const saving = ref(false)
 
 onMounted(() => {
-  folderStore.refreshFolders()
+  if (!folderStore.loaded) void folderStore.refreshFolders().catch(() => {})
 })
 
-function openAdd() {
-  isEdit.value = false
-  form.value = { folderId: null, name: '' }
-  dialogVisible.value = true
-}
-
-function openEdit(item) {
-  isEdit.value = true
-  form.value = { folderId: item.folderId, name: item.name }
-  dialogVisible.value = true
-}
-
-async function handleSubmit() {
-  if (!form.value.name.trim()) return
-  if (isEdit.value) {
-    await folderUpdate(form.value.folderId, form.value.name)
-    ElMessage.success(t('folderUpdated'))
-  } else {
-    await folderAdd(form.value.name)
-    ElMessage.success(t('folderCreated'))
+async function sort(item, direction) {
+  if (saving.value) return
+  saving.value = true
+  try {
+    await folderSort(item.folderId, direction)
+    await folderStore.refreshFolders()
+  } catch {} finally {
+    saving.value = false
   }
-  dialogVisible.value = false
-  await folderStore.refreshFolders()
 }
 
 async function handleDelete(item) {
@@ -130,6 +113,17 @@ async function handleDelete(item) {
 }
 .folder-item:hover .folder-actions {
   opacity: 1;
+}
+.folder-actions button {
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+.folder-actions button:disabled {
+  cursor: default;
+  opacity: 0.45;
 }
 .folder-actions .icon {
   cursor: pointer;

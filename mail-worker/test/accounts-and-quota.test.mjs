@@ -42,6 +42,7 @@ test('concurrent sends reserve daily quota and failed recipients release their r
 	await init();
 	sqlite.exec(`
 		UPDATE role SET send_type = 'day', send_count = 1 WHERE role_id = 1;
+		INSERT INTO role_perm (role_id, perm_id) SELECT 1, perm_id FROM perm WHERE perm_key = 'email:send';
 		INSERT INTO user (user_id, email, password, salt, send_count, send_count_day)
 		VALUES (1, 'one@example.test', '', '', 1, '2000-01-01');
 		INSERT INTO account (account_id, user_id, email) VALUES (1, 1, 'one@example.test');

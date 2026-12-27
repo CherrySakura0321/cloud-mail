@@ -3,6 +3,8 @@ import orm from '../entity/orm';
 import folder from '../entity/folder';
 import email from '../entity/email';
 import account from '../entity/account';
+import user from '../entity/user';
+import role from '../entity/role';
 import { isDel } from '../const/entity-const';
 import BizError from '../error/biz-error';
 import { t } from '../i18n/i18n';
@@ -16,8 +18,41 @@ const folderService = {
 		defaultAppearance: '',
 		nameRequired: 'folderNameRequired',
 		nameExists: 'folderNameExists',
-		missing: 'folderNotExist'
+		missing: 'folderNotExist',
+		insensitive: true,
+		nextSort: (db, userId) => db.select({ next: sql`COALESCE(MAX(${folder.sort}), 0) + 1` })
+			.from(folder).where(eq(folder.userId, userId)),
+		mayAdd: (c, db, userId) => exists(db.select({ id: user.userId }).from(user)
+			.leftJoin(role, eq(role.roleId, user.type))
+			.where(and(eq(user.userId, userId), or(
+				eq(user.email, c.env.admin ?? ''),
+				eq(role.folderCount, 0),
+				sql`(SELECT COUNT(*) FROM folder WHERE user_id = ${userId}) < ${role.folderCount}`
+			))))
 	}),
+
+	async sort(c, { folderId, direction }, userId) {
+		const id = positiveId(folderId, 'folderNotExist');
+		if (!['up', 'down'].includes(direction)) throw new BizError(t('folderInvalid'), 400);
+		const offset = direction === 'up' ? -1 : 1;
+		// Rank by both keys so folders sharing a legacy sort value can still move.
+		await c.env.db.prepare(`
+			WITH positions AS MATERIALIZED (
+				SELECT folder_id, ROW_NUMBER() OVER (ORDER BY sort, folder_id) AS position
+				FROM folder WHERE user_id = ?
+			), pair AS MATERIALIZED (
+				SELECT current.position AS first, neighbor.position AS second
+				FROM positions current JOIN positions neighbor ON neighbor.position = current.position + ?
+				WHERE current.folder_id = ?
+			)
+			UPDATE folder SET sort = (
+				SELECT CASE p.position
+					WHEN pair.first THEN pair.second WHEN pair.second THEN pair.first ELSE p.position END
+				FROM positions p CROSS JOIN pair WHERE p.folder_id = folder.folder_id
+			)
+			WHERE user_id = ? AND EXISTS (SELECT 1 FROM pair)
+		`).bind(userId, offset, id, userId).run();
+	},
 
 	// Adapt maillab/cloud-mail@c2115a4's atomic unfile-and-delete for existing folder icons and IDs.
 	async delete(c, { folderId }, userId) {
@@ -56,9 +91,10 @@ const folderService = {
 		)).returning({ emailId: email.emailId }).all();
 		if (!updated.length) {
 			if (target && !await target.get()) throw new BizError(t('folderNotExist'), 404);
-			if (onlyUnfiled) return;
+			if (onlyUnfiled) return [];
 			throw new BizError(t('emailNotExist'), 404);
 		}
+		return updated.map(row => row.emailId);
 	}
 };
 

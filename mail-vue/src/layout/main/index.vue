@@ -3,8 +3,8 @@
     <div :class="accountShow && hasPerm('account:query') ? 'block-show' : 'block-hide'" @click="uiStore.accountShow = false"></div>
     <account  :class="accountShow && hasPerm('account:query') ? 'show' : 'hide'" />
     <router-view class="main-view" v-slot="{ Component,route }">
-      <keep-alive :include="['email','all-email','send','sys-setting','star','user','role','analysis','reg-key','draft']">
-        <component :is="Component" :key="route.name"/>
+      <keep-alive :include="cachedViews" :max="12">
+        <component :is="Component" :key="listKey(route)" />
       </keep-alive>
     </router-view>
   </div>
@@ -20,6 +20,13 @@ import { hasPerm } from "@/perm/perm.js"
 const settingStore = useSettingStore()
 const uiStore = useUiStore();
 const route = useRoute()
+const cachedViews = ['email', 'all-email', 'send', 'sys-setting', 'star', 'trash', 'user', 'role', 'analysis', 'reg-key', 'draft']
+function listKey(route) {
+  if (route.name === 'email-folder') return 'folder:' + route.params.folderId
+  if (route.name === 'folder') return 'folder-name:' + route.params.folderName
+  if (route.name === 'email-tag') return 'tag:' + route.params.tagId
+  return route.name
+}
 let  innerWidth =  window.innerWidth
 
 let elNotification = null
@@ -146,7 +153,7 @@ const handleResize = () => {
 
 .main-box-show {
   display: grid;
-  grid-template-columns: 260px  1fr;
+  grid-template-columns: var(--account-panel-width) 1fr;
   height: calc(100% - 60px);
   @media (max-width: 767px) {
     grid-template-columns: 1fr;

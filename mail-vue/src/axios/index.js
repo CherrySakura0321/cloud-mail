@@ -31,7 +31,17 @@ http.interceptors.response.use(async response => {
     }
     throw error;
 }, error => {
-    if (axios.isCancel(error) || error.config?.noMsg) return Promise.reject(error);
+    if (axios.isCancel(error)) return Promise.reject(error);
+    if (error.response?.status === 401 && error.config?.headers?.Authorization === localStorage.getItem('token')) {
+        clearClientSession();
+        void router.replace({ name: 'login' });
+    }
+    if (error.response?.status === 403) {
+        const denied = { code: 403, message: error.response.data?.message ?? i18n.global.t('unauthorized') };
+        if (!error.config?.noMsg) ElMessage({ message: denied.message, type: 'warning', plain: true, grouping: true });
+        return Promise.reject(denied);
+    }
+    if (error.config?.noMsg) return Promise.reject(error);
     let key = 'reqFailErrorMsg';
     if (error.code === 'ERR_NETWORK') key = 'networkErrorMsg';
     else if (['ECONNABORTED', 'ETIMEDOUT'].includes(error.code)) key = 'timeoutErrorMsg';
@@ -41,5 +51,3 @@ http.interceptors.response.use(async response => {
 });
 
 export default http;
-
-

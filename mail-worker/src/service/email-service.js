@@ -17,7 +17,6 @@ import { parseHTML } from 'linkedom';
 import userService from './user-service';
 import roleService from './role-service';
 import user from '../entity/user';
-import starService from './star-service';
 import dayjs from 'dayjs';
 import mailSendDaily from '../entity/mail-send-daily';
 import { toUtc } from '../utils/date-uitil';
@@ -50,17 +49,20 @@ function trimMailSearch(value) {
 const emailService = {
 
 	async list(c, params, userId) {
+		const folderId = params.folderId ?? 0;
+		const filters = this.folderFilter(orm(c), userId, folderId);
+		const search = this.mailSearchFilters(params, userId);
+		if (params.folder === 'trash') {
+			return this.mailboxPage(c, params, userId, and(...search), undefined, undefined, emailConst.TRASH);
+		}
+		if (folderId !== 0 && folderId !== '0' && folderId !== '') {
+			return this.mailboxPage(c, params, userId, and(filters, ...search), filters);
+		}
 		const accountId = positiveId(params.accountId, 'emptyAccountId');
 		const accountRow = await this.mailboxAccount(c, accountId, userId);
 		const allReceive = Number(params.allReceive ?? accountRow.allReceive) === 1;
 		const type = Number(params.type) === emailConst.type.SEND ? emailConst.type.SEND : emailConst.type.RECEIVE;
-		const db = orm(c);
-		const mailbox = and(
-			eq(email.type, type),
-			allReceive ? undefined : eq(email.accountId, accountId),
-			this.folderFilter(db, userId, params.folderId)
-		);
-		const search = this.mailSearchFilters(params, userId);
+		const mailbox = and(eq(email.type, type), allReceive ? undefined : eq(email.accountId, accountId), filters);
 		return this.mailboxPage(c, params, userId, and(mailbox, ...search), mailbox, accountId);
 	},
 
@@ -71,26 +73,32 @@ const emailService = {
 	},
 
 	folderFilter(db, userId, folderId) {
-		if (folderId == null || folderId === '') return undefined;
-		if (folderId === '0' || folderId === 0) {
+		if (folderId == null) return undefined;
+		if (folderId === '0' || folderId === 0 || folderId === '') {
 			return or(isNull(email.folderId), eq(email.folderId, 0));
 		}
 		const id = positiveId(folderId, 'folderNotExist');
 		return and(
 			eq(email.folderId, id),
+			sql`${email.folderId} > 0`,
 			exists(db.select({ id: folder.folderId }).from(folder).where(folderService.owned(userId, id)))
 		);
 	},
 
 	// Inbox, sent items, folders and tags share ownership, paging and payload rules.
-	async mailboxPage(c, params, userId, filters, latestFilters, accountId = 0) {
+	async mailboxPage(c, params, userId, filters, latestFilters, accountId, state = isDel.NORMAL) {
 		const db = orm(c);
-		const cursor = Number(params.emailId) || 0;
-		const ascending = Number(params.timeSort) === 1;
+		const id = Number(params.emailId) || 0;
+		const trash = state === emailConst.TRASH;
+		const ascending = !trash && Number(params.timeSort) === 1;
+		const date = typeof params.createTime === 'string' && params.createTime.length <= 32 ? params.createTime : '';
+		const cursor = id ? (trash && date
+			? sql`(${email.createTime}, ${email.emailId}) < (${date}, ${id})`
+			: ascending ? gt(email.emailId, id) : lt(email.emailId, id)) : undefined;
 		const full = Number(params.full ?? 1) === 1;
 		const active = and(
 			eq(email.userId, userId),
-			eq(email.isDel, isDel.NORMAL),
+			eq(email.isDel, state),
 			ne(email.status, emailConst.status.SAVING),
 			eq(account.isDel, isDel.NORMAL)
 		);
@@ -102,18 +110,22 @@ const emailService = {
 		const listQuery = db.select({
 			...(full ? emailListColumns : emailBriefColumns), starId
 		}).from(email).innerJoin(account, accountJoin)
-			.where(and(where, cursor ? (ascending ? gt(email.emailId, cursor) : lt(email.emailId, cursor)) : undefined))
-			.orderBy(ascending ? asc(email.emailId) : desc(email.emailId)).limit(pageSize(params.size));
+			.where(and(where, cursor))
+			.orderBy(...(trash ? [desc(email.createTime), desc(email.emailId)]
+				: [ascending ? asc(email.emailId) : desc(email.emailId)]))
+			.limit(pageSize(params.size));
 		const totalQuery = db.select({ total: count() }).from(email).innerJoin(account, accountJoin).where(where);
-		const latestQuery = db.select({
+		const latestQuery = accountId === undefined ? undefined : db.select({
 			emailId: email.emailId, accountId: email.accountId, userId: email.userId
 		}).from(email).innerJoin(account, accountJoin).where(and(active, latestFilters))
 			.orderBy(desc(email.emailId)).limit(1);
 
-		const [list, totalRow, latestEmail] = await Promise.all([listQuery.all(), totalQuery.get(), latestQuery.get()]);
+		const [list, totalRow, latestEmail] = await Promise.all([listQuery.all(), totalQuery.get(), latestQuery?.get()]);
 		for (const item of list) item.isStar = item.starId == null ? 0 : 1;
 		await this.populateMailboxList(c, list, full);
-		return { list, total: totalRow.total, latestEmail: latestEmail ?? { emailId: 0, accountId, userId } };
+		const result = { list, total: totalRow.total };
+		if (latestQuery) result.latestEmail = latestEmail ?? { emailId: 0, accountId, userId };
+		return result;
 	},
 
 	async populateMailboxList(c, list, full) {
@@ -257,20 +269,37 @@ const emailService = {
 		return conditions;
 	},
 
-	async delete(c, params, userId) {
-		const ids = mailIds(params.emailIds);
-		const { syncDelete } = await settingService.query(c);
-		const owner = and(eq(email.userId, userId), inArray(email.emailId, idValues(ids)));
+	userMailFilter(db, userId, emailIds, state) {
+		const ownedAccounts = db.select({ id: account.accountId }).from(account)
+			.where(and(eq(account.userId, userId), eq(account.isDel, isDel.NORMAL)));
+		return and(eq(email.userId, userId), Array.isArray(state) ? inArray(email.isDel, state) : eq(email.isDel, state),
+			ne(email.status, emailConst.status.SAVING),
+			inArray(email.emailId, idValues(mailIds(emailIds))), inArray(email.accountId, ownedAccounts));
+	},
 
-		if (syncDelete === settingConst.syncDelete.OPEN) {
-			const owned = await orm(c).select({ emailId: email.emailId }).from(email).where(owner).all();
-			if (owned.length) {
-				await this.physicsDelete(c, { emailIds: owned.map(row => row.emailId).join(',') });
-			}
-			return;
-		}
-		// A soft-deleted message can be restored with its existing labels.
-		await orm(c).update(email).set({ isDel: isDel.DELETE }).where(owner).run();
+	// Preserve filing and timestamp when retrying the move into trash.
+	async delete(c, { emailIds }, userId) {
+		const db = orm(c);
+		await db.update(email).set({ isDel: emailConst.TRASH, trashTime: sql`CURRENT_TIMESTAMP` })
+			.where(this.userMailFilter(db, userId, emailIds, isDel.NORMAL)).run();
+	},
+
+	async restore(c, { emailIds }, userId) {
+		const db = orm(c);
+		await db.update(email).set({ isDel: isDel.NORMAL, trashTime: null })
+			.where(this.userMailFilter(db, userId, emailIds, emailConst.TRASH)).run();
+	},
+
+	async trashDelete(c, { emailIds }, userId) {
+		const { syncDelete } = await settingService.query(c);
+		await this.deleteFromTrash(c, this.userMailFilter(orm(c), userId, emailIds, emailConst.TRASH), syncDelete);
+	},
+
+	async deleteFromTrash(c, filter, syncDelete) {
+		if (syncDelete === settingConst.syncDelete.OPEN) return this.deleteEmailRows(c, filter);
+		const deleted = await orm(c).update(email).set({ isDel: isDel.DELETE, trashTime: null })
+			.where(filter).returning({ emailId: email.emailId }).all();
+		return deleted.length;
 	},
 
 	receive(c, params, cidAttList, r2domain) {
@@ -598,6 +627,7 @@ const emailService = {
 			content: this.imgReplace(html, imageDataList, r2Domain),
 			status: useCloudflareEmail ? emailConst.status.DELIVERED : emailConst.status.SENT,
 			type: emailConst.type.SEND,
+			unread: emailConst.unread.READ,
 			resendEmailId: providerId,
 			senderEmail: sendEmail,
 			toEmail: receiveEmail.join(', '),
@@ -876,6 +906,7 @@ const emailService = {
 
 			//把发件人邮件改成收件
 			const emailValues = {...sendEmailData}
+			emailValues.unread = emailConst.unread.UNREAD;
 			emailValues.bcc = '[]';
 			emailValues.status = emailConst.status.RECEIVE;
 			emailValues.type = emailConst.type.RECEIVE;
@@ -1086,16 +1117,17 @@ const emailService = {
 		return document.toString();
 	},
 
-	selectById(c, emailId, userId) {
+	selectById(c, emailId, userId, state = isDel.NORMAL) {
 		return orm(c).select().from(email).where(and(
 			eq(email.emailId, emailId),
-			eq(email.isDel, isDel.NORMAL),
+			eq(email.isDel, state),
 			userId == null ? undefined : eq(email.userId, userId)
 		)).get();
 	},
 
-	async detail(c, value, userId) {
-		const row = await this.selectById(c, positiveId(value, 'emailNotExist'), userId);
+	async detail(c, value, userId, mailbox) {
+		const state = mailbox === 'trash' ? emailConst.TRASH : isDel.NORMAL;
+		const row = await this.selectById(c, positiveId(value, 'emailNotExist'), userId, state);
 		if (!row) throw new BizError(t('emailNotExist'), 404);
 		await this.mailboxAccount(c, row.accountId, userId);
 		const starred = await orm(c).select({ id: star.starId }).from(star).where(and(
@@ -1120,6 +1152,7 @@ const emailService = {
 				eq(account.isDel, isDel.NORMAL),
 				allReceive ? undefined : eq(email.accountId, accountId),
 				eq(email.type, emailConst.type.RECEIVE),
+				this.folderFilter(orm(c), userId, 0),
 				ne(email.status, emailConst.status.SAVING)
 			))
 			.orderBy(desc(email.emailId)).limit(50).all();
@@ -1128,17 +1161,37 @@ const emailService = {
 		return list;
 	},
 
-	async physicsDelete(c, params) {
-		let { emailIds } = params;
-		emailIds = emailIds.split(',').map(Number);
-		await attService.removeByEmailIds(c, emailIds);
-		await starService.removeByEmailIds(c, emailIds);
-		await orm(c).delete(email).where(inArray(email.emailId, emailIds)).run();
+	async physicsDelete(c, { emailIds }) {
+		return this.deleteEmailRows(c, inArray(email.emailId, idValues(mailIds(emailIds, { limit: Infinity }))));
 	},
 
-	async physicsDeleteUserIds(c, userIds) {
-		await attService.removeByUserIds(c, userIds);
-		await orm(c).delete(email).where(inArray(email.userId, userIds)).run();
+	// Apply the eligibility condition within the transaction that removes database rows.
+	// Attachments shared with surviving messages keep their objects.
+	async deleteEmailRows(c, filter, dependents = [], attachmentOwner) {
+		const db = orm(c);
+		const eligible = db.select({ id: email.emailId }).from(email).where(filter);
+		const [files, deleted] = await db.batch([
+			db.delete(att).where(or(inArray(att.emailId, eligible), attachmentOwner)).returning({ key: att.key }),
+			db.delete(email).where(filter).returning({ id: email.emailId }),
+			...dependents
+		]);
+		const keys = [...new Set(files.map(file => file.key).filter(Boolean))];
+		if (keys.length) {
+			const references = await db.selectDistinct({ key: att.key }).from(att)
+				.where(inArray(att.key, idValues(keys))).all();
+			const retained = new Set(references.map(file => file.key));
+			try {
+				await attService.batchDelete(c, keys.filter(key => !retained.has(key)));
+			} catch (error) {
+				console.error('Mail attachment cleanup failed', { name: error.name, count: keys.length });
+			}
+		}
+		return deleted.length;
+	},
+
+	async physicsDeleteUserIds(c, userIds, dependents) {
+		await this.deleteEmailRows(c, inArray(email.userId, idValues(userIds)), dependents,
+			inArray(att.userId, idValues(userIds)));
 	},
 
 	updateEmailStatus(c, params) {
@@ -1159,7 +1212,7 @@ const emailService = {
 			.where(and(
 				inArray(email.userId, userIds),
 				eq(email.type, type),
-				eq(email.isDel, del),
+				del === isDel.NORMAL ? inArray(email.isDel, [isDel.NORMAL, emailConst.TRASH]) : eq(email.isDel, del),
 				ne(email.status, emailConst.status.SAVING),
 			))
 			.groupBy(email.userId);
@@ -1315,8 +1368,21 @@ const emailService = {
 		).run();
 	},
 
+	async cleanTrash(c, days, syncDelete) {
+		if (!Number.isSafeInteger(days) || days <= 0) return;
+		const cutoff = toUtc().subtract(days, 'day').format('YYYY-MM-DD HH:mm:ss');
+		const expired = orm(c).select({ id: email.emailId }).from(email)
+			.where(and(eq(email.isDel, emailConst.TRASH), lt(email.trashTime, cutoff)))
+			.orderBy(asc(email.trashTime), asc(email.emailId)).limit(95);
+		const filter = and(eq(email.isDel, emailConst.TRASH), inArray(email.emailId, expired));
+		while (await this.deleteFromTrash(c, filter, syncDelete) === 95) {
+			// Keep each cleanup statement bounded.
+		}
+	},
+
 	async autoClean(c) {
-		const { autoCleanDays, autoCleanExclude } = await settingService.query(c);
+		const { trashCleanDays, syncDelete, autoCleanDays, autoCleanExclude } = await settingService.query(c);
+		await this.cleanTrash(c, Number(trashCleanDays), syncDelete);
 		const days = Number(autoCleanDays);
 
 		if (!days || days <= 0) {
@@ -1418,11 +1484,15 @@ const emailService = {
 		await orm(c).delete(email).where(eq(email.accountId, accountId)).run();
 	},
 
-	async read(c, params, userId) {
-		const { emailIds } = params;
-		const ids = mailIds(emailIds);
-		await orm(c).update(email).set({ unread: emailConst.unread.READ })
-			.where(and(eq(email.userId, userId), inArray(email.emailId, idValues(ids)))).run();
+	async read(c, { emailIds, unread }, userId) {
+		const db = orm(c);
+		await db.update(email).set({
+			unread: Number(unread ?? emailConst.unread.READ) === emailConst.unread.UNREAD
+				? emailConst.unread.UNREAD : emailConst.unread.READ
+		}).where(and(
+			this.userMailFilter(db, userId, emailIds, [isDel.NORMAL, emailConst.TRASH]),
+			eq(email.type, emailConst.type.RECEIVE)
+		)).run();
 	},
 
 	moveToFolder(c, params, userId) {

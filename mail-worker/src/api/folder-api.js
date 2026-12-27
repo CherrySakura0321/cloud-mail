@@ -22,3 +22,13 @@ app.get('/folder/list', async (c) => {
 	const data = await folderService.list(c, userContext.getUserId(c));
 	return c.json(result.ok(data));
 });
+
+app.put('/folder/sort', async (c) => {
+	await folderService.sort(c, await c.req.json(), userContext.getUserId(c));
+	return c.json(result.ok());
+});
+
+app.put('/email/move', async (c) => {
+	const ids = await folderService.move(c, await c.req.json(), userContext.getUserId(c));
+	return c.json(result.ok(ids));
+});

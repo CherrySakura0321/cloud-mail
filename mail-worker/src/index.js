@@ -8,6 +8,7 @@ import oauthService from './service/oauth-service';
 import analysisService from './service/analysis-service';
 import { handleWsUpgrade } from './websocket/connect';
 import proxyService from './service/proxy-service';
+import settingService from './service/setting-service';
 export { MailHub } from './websocket/hub'; // Durable Object 必须从 Worker 入口导出
 export default {
 	 async fetch(req, env, ctx) {
@@ -16,10 +17,11 @@ export default {
 
 		// WebSocket：浏览器连 /realtime，转到 MailHub Durable Object
 		if (url.pathname === '/realtime') {
+			await settingService.query({ env });
 			return handleWsUpgrade(req, env);
 		}
 
-		// 邮件图片代理：校验链接签名后，由 Worker 代拉外链图。
+		// 邮件图片代理在验签后代拉图片。
 		if (url.pathname === '/proxy') {
 			return proxyService.fetchImage(env, url.searchParams);
 		}
@@ -45,6 +47,7 @@ export default {
 	},
 	email: email,
 	async scheduled(c, env, ctx) {
+		await settingService.query({ env });
 		if (c.cron === '*/30 * * * *') {
 			await analysisService.refreshEchartsCache({ env })
 			return;

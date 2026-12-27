@@ -10,9 +10,9 @@ export function positiveId(value, errorKey = 'invalidMailSelection') {
 	return id;
 }
 
-export function mailIds(value, { allowEmpty = false } = {}) {
+export function mailIds(value, { allowEmpty = false, limit = 100 } = {}) {
 	const ids = typeof value === 'string' ? value.split(',') : value;
-	if (!Array.isArray(ids) || (!allowEmpty && !ids.length) || ids.length > 100) {
+	if (!Array.isArray(ids) || (!allowEmpty && !ids.length) || ids.length > limit) {
 		throw new BizError(t('invalidMailSelection'), 400);
 	}
 	return [...new Set(ids.map(id => positiveId(id)))];

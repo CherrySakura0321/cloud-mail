@@ -1,6 +1,5 @@
-import settingService from '../service/setting-service';
 import userService from '../service/user-service';
-import { seedAiPermissions } from './permissions';
+import { seedAiPermissions, seedFolderPermissions } from './permissions';
 
 async function tableColumns(db, table) {
 	const { results } = await db.prepare(`PRAGMA table_info(${table})`).all();
@@ -30,17 +29,28 @@ async function addColumns(db, table, definitions, afterAdd = []) {
 	}
 }
 
+const inFlight = new WeakMap();
+
 const dbInit = {
 	async init(c) {
-		if (!c.env.jwt_secret || c.req.param('secret') !== c.env.jwt_secret) {
-			return c.text('❌ JWT secret mismatch', 403);
+		const db = c.env.db;
+		if (!db) throw new Error('D1 database not bound');
+		let pending = inFlight.get(db);
+		if (!pending) {
+			pending = this.prepare(c);
+			inFlight.set(db, pending);
 		}
+		try {
+			await pending;
+		} finally {
+			if (inFlight.get(db) === pending) inFlight.delete(db);
+		}
+	},
 
+	async prepare(c) {
 		await this.intDB(c);
 		await this.migrateSchema(c.env.db);
 		await userService.initAdmin(c);
-		await settingService.refresh(c);
-		return c.text('success');
 	},
 
 	async migrateSchema(db) {
@@ -77,6 +87,7 @@ const dbInit = {
 			github_switch: 'INTEGER NOT NULL DEFAULT 1',
 			google_switch: 'INTEGER NOT NULL DEFAULT 1',
 			auto_clean_days: 'INTEGER NOT NULL DEFAULT 0',
+			trash_clean_days: 'INTEGER NOT NULL DEFAULT 30',
 			auto_clean_exclude: "TEXT NOT NULL DEFAULT ''",
 			webhook_url: "TEXT NOT NULL DEFAULT ''",
 			webhook_status: 'INTEGER NOT NULL DEFAULT 1',
@@ -100,11 +111,14 @@ const dbInit = {
 			send_count_version: 'INTEGER NOT NULL DEFAULT 0'
 		}, [`UPDATE user SET send_count_day = date('now')
 			WHERE send_count_day = '' AND type IN (SELECT role_id FROM role WHERE send_type = 'day')`]);
+		await addColumns(db, 'role', { folder_count: 'INTEGER NOT NULL DEFAULT 5' });
 		await addColumns(db, 'email', { unread: 'INTEGER NOT NULL DEFAULT 0' }, ['UPDATE email SET unread = 1']);
 		await addColumns(db, 'email', {
 			code: "TEXT NOT NULL DEFAULT ''",
 			sender_email: "TEXT NOT NULL DEFAULT ''",
-			folder_id: 'INTEGER DEFAULT NULL'
+			folder_id: 'INTEGER NOT NULL DEFAULT 0',
+			trash_time: 'TEXT',
+			to_email: "TEXT NOT NULL DEFAULT ''"
 		});
 
 		await db.batch([
@@ -176,10 +190,12 @@ const dbInit = {
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_oauth_user_id ON oauth(user_id)'),
 			// Adapt the owner and folder indexes from maillab/cloud-mail@c2115a4 for nullable folder IDs and legacy names.
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_folder_user_sort ON folder(user_id, sort, folder_id)'),
-			db.prepare('CREATE INDEX IF NOT EXISTS idx_folder_owner_name ON folder(user_id, name)'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_folder_owner_name_nocase ON folder(user_id, name COLLATE NOCASE)'),
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_tag_user_sort ON tag(user_id, sort, tag_id)'),
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_tag_owner_name ON tag(user_id, name)'),
-			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_owner_folder ON email(user_id, folder_id, is_del, email_id)'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_folder ON email(user_id, folder_id, is_del, email_id, account_id) WHERE folder_id > 0'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_trash_created ON email(user_id, is_del, create_time, email_id, account_id) WHERE is_del = 2'),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_trash_expiry ON email(is_del, trash_time) WHERE trash_time IS NOT NULL'),
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_tag_lookup ON email_tag(tag_id, email_id)'),
 			// Old concurrent writes could create identical links. Keep one row for each relationship.
 			db.prepare(`DELETE FROM email_tag WHERE id NOT IN (SELECT min(id) FROM email_tag GROUP BY email_id, tag_id)
@@ -187,6 +203,8 @@ const dbInit = {
 			db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_email_tag_unique ON email_tag(email_id, tag_id)'),
 			db.prepare(`CREATE TRIGGER IF NOT EXISTS tr_email_tags_after_email_delete AFTER DELETE ON email
 				BEGIN DELETE FROM email_tag WHERE email_id = OLD.email_id; END`),
+			db.prepare(`CREATE TRIGGER IF NOT EXISTS tr_email_stars_after_email_delete AFTER DELETE ON email
+				BEGIN DELETE FROM star WHERE email_id = OLD.email_id; END`),
 			db.prepare(`CREATE TRIGGER IF NOT EXISTS tr_email_tags_after_tag_delete AFTER DELETE ON tag
 				BEGIN DELETE FROM email_tag WHERE tag_id = OLD.tag_id; END`),
 			db.prepare(`CREATE TRIGGER IF NOT EXISTS tr_mail_groups_after_user_delete AFTER DELETE ON user
@@ -196,7 +214,33 @@ const dbInit = {
 				END`)
 		]);
 
+		// The marker and data updates share a transaction. Repeated init preserves user choices.
+		await db.batch([
+			db.prepare('CREATE TABLE IF NOT EXISTS schema_migration (name TEXT PRIMARY KEY)'),
+			db.prepare(`UPDATE email SET unread = 1,
+				sender_email = COALESCE(NULLIF(sender_email, ''), send_email, ''),
+				to_email = COALESCE(NULLIF(to_email, ''), (
+					SELECT group_concat(NULLIF(trim(CASE r.type
+						WHEN 'object' THEN json_extract(r.value, '$.address') WHEN 'text' THEN r.value END), ''), ', ')
+					FROM json_each(CASE WHEN json_valid(email.recipient) THEN email.recipient ELSE '[]' END) AS r
+					WHERE typeof(r.key) = 'integer'
+				), '')
+			WHERE type = 1 AND (unread = 0 OR coalesce(sender_email, '') = '' OR coalesce(to_email, '') = '')
+				AND NOT EXISTS (SELECT 1 FROM schema_migration WHERE name = 'mailbox-trash-v1')`),
+			db.prepare(`UPDATE email SET folder_id = 0 WHERE folder_id > 0
+				AND NOT EXISTS (SELECT 1 FROM folder WHERE folder_id = email.folder_id AND user_id = email.user_id)
+				AND NOT EXISTS (SELECT 1 FROM schema_migration WHERE name = 'mailbox-trash-v1')`),
+			db.prepare("INSERT OR IGNORE INTO schema_migration (name) VALUES ('mailbox-trash-v1')")
+		]);
+		await seedFolderPermissions(db);
 		await seedAiPermissions(db);
+
+		// Older databases may have a non-unique index of a similar name.
+		const userIndex = await db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_user_email_unique_nocase'").first();
+		if (!userIndex && !await db.prepare('SELECT 1 FROM user GROUP BY email COLLATE NOCASE HAVING COUNT(*) > 1 LIMIT 1').first()) {
+			await db.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_user_email_unique_nocase ON user(email COLLATE NOCASE)').run();
+		}
+
 	},
 
 	// 2.0 及之前：最终表结构一次 batch 建好，不再逐步 ALTER
@@ -356,7 +400,7 @@ const dbInit = {
 					description TEXT,
 					user_id INTEGER,
 					is_default INTEGER DEFAULT 0,
-					send_count INTEGER,
+					send_count INTEGER DEFAULT 0,
 					send_type TEXT NOT NULL DEFAULT 'count',
 					account_count INTEGER,
 					avail_domain TEXT NOT NULL DEFAULT '',
@@ -393,7 +437,6 @@ const dbInit = {
 			`),
 			c.env.db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_user_id_account_id ON email(user_id, account_id)`),
 			c.env.db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_account_email_nocase ON account (email COLLATE NOCASE)`),
-			c.env.db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_email_nocase ON user (email COLLATE NOCASE)`),
 			c.env.db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_setting_code ON reg_key(code COLLATE NOCASE)`),
 			c.env.db.prepare(`
 				INSERT INTO setting (
@@ -453,7 +496,7 @@ const dbInit = {
 			c.env.db.prepare(`
 				WITH default_permissions(id, perm_id) AS (
 					VALUES (100, 2), (101, 21), (102, 22), (103, 23), (104, 24),
-					       (105, 4), (106, 5), (107, 1), (108, 3)
+					       (105, 4), (106, 5), (107, 1)
 				)
 				INSERT INTO role_perm (id, role_id, perm_id)
 				SELECT id, 1, perm_id FROM default_permissions
@@ -464,7 +507,7 @@ const dbInit = {
 				INSERT INTO role (
 					role_id, name, key, create_time, sort, description, user_id, is_default, send_count, send_type, account_count, avail_domain, ban_email, ban_email_type
 				)
-				SELECT 1, '普通用户', NULL, '0000-00-00 00:00:00', 0, '只有普通使用权限', 0, 1, NULL, 'ban', 10, '', '', 0
+				SELECT 1, '普通用户', NULL, '0000-00-00 00:00:00', 0, '只有普通使用权限', 0, 1, 0, 'count', 10, '', '', 0
 				WHERE NOT EXISTS (SELECT 1 FROM role)
 			`)
 		]);

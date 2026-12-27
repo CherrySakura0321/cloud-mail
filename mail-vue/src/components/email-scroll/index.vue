@@ -12,17 +12,31 @@
 
         <Icon class="icon reload" icon="ion:reload" width="18" height="18" @click="refresh"/>
         <slot name="first"></slot>
-        <Icon v-perm="'email:delete'" class="icon delete" icon="uiw:delete" width="16" height="16"
-              v-if="getSelectedMailsIds().length > 0"
-              @click="handleDelete"/>
-        <Icon v-perm="'email:delete'" class="icon delete" icon="fluent:mail-read-20-regular" width="21" height="21"
-              v-if="getSelectedMailsIds().length > 0 && showUnread"
-              @click="handleRead"/>
+        <ActionTip v-if="getSelectedMailsIds().length && canDelete" :label="t(deleteLabel)">
+          <button class="mail-action icon" type="button" :aria-label="t(deleteLabel)" @click="handleDelete">
+            <Icon icon="uiw:delete" width="16" height="16" />
+          </button>
+        </ActionTip>
+        <ActionTip v-if="isTrash && getSelectedMailsIds().length" :label="t('restoreMail')">
+          <button class="mail-action icon" type="button" :aria-label="t('restoreMail')" @click="restoreSelection">
+            <Icon icon="carbon:reset-alt" width="19" height="19" />
+          </button>
+        </ActionTip>
+        <ActionTip v-if="showUnread && selectedReceived.length" :label="t('markAsRead')">
+          <button class="mail-action icon" type="button" :aria-label="t('markAsRead')" @click="setReadState(selectedReceived, EmailUnreadEnum.READ)">
+            <Icon icon="fluent:mail-read-20-regular" width="21" height="21" />
+          </button>
+        </ActionTip>
+        <ActionTip v-if="showUnread && selectedReceived.length" :label="t('markAsUnread')">
+          <button class="mail-action icon" type="button" :aria-label="t('markAsUnread')" @click="setReadState(selectedReceived, EmailUnreadEnum.UNREAD)">
+            <Icon icon="fluent:mail-unread-20-regular" width="21" height="21" />
+          </button>
+        </ActionTip>
         <Icon class="icon" icon="mdi:folder-outline" width="18" height="18"
-              v-if="getSelectedMailsIds().length > 0"
+              v-if="canOrganize && getSelectedMailsIds().length"
               @click="openGroup('folder', true)" :title="t('batchMoveFolder')"/>
         <Icon class="icon" icon="mdi:tag-outline" width="18" height="18"
-              v-if="getSelectedMailsIds().length > 0"
+              v-if="canOrganize && getSelectedMailsIds().length"
               @click="openGroup('tag', true)" :title="t('batchAddTag')"/>
       </div>
 
@@ -170,15 +184,15 @@
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item v-if="['email'].includes(props.type)" @click="emailRead(rightClickEmail.emailId)" >
+          <el-dropdown-item v-if="showUnread && rightClickEmail.type === 0" @click="toggleRead(rightClickEmail)" >
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="fluent:mail-read-20-regular" width="20" height="20" />
-                <span>{{t('markAsRead')}}</span>
+                <span>{{t(rightClickEmail.unread === EmailUnreadEnum.UNREAD ? 'markAsRead' : 'markAsUnread')}}</span>
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item v-if="['email','star'].includes(props.type)" @click="openReply(rightClickEmail)">
+          <el-dropdown-item v-if="canOrganize && rightClickEmail.type === 0 && hasPerm('email:send')" @click="openReply(rightClickEmail)">
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="fluent-mdl2:reply" width="19" height="19"  />
@@ -186,7 +200,7 @@
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item v-if="['email','send', 'star'].includes(props.type)" @click="openForward(rightClickEmail)">
+          <el-dropdown-item v-if="canOrganize && hasPerm('email:send')" @click="openForward(rightClickEmail)">
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="iconoir:arrow-up-right" width="19" height="19"  />
@@ -194,7 +208,7 @@
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item v-if="['email','send', 'star'].includes(props.type)" @click="starChange(rightClickEmail)">
+          <el-dropdown-item v-if="canOrganize || isTrash" @click="starChange(rightClickEmail)">
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="solar:star-line-duotone" width="19" height="19"/>
@@ -226,7 +240,7 @@
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item v-if="['email','star','send'].includes(props.type)" @click="openGroup('folder', false)">
+          <el-dropdown-item v-if="canOrganize" @click="openGroup('folder', false)">
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="mdi:folder-outline" width="18" height="18" />
@@ -234,7 +248,7 @@
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item v-if="['email','star','send'].includes(props.type)" @click="openGroup('tag', false)">
+          <el-dropdown-item v-if="canOrganize" @click="openGroup('tag', false)">
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="mdi:tag-outline" width="18" height="18" />
@@ -242,11 +256,17 @@
               </div>
             </template>
           </el-dropdown-item>
-          <el-dropdown-item @click="rightDelete(rightClickEmail.emailId)">
+          <el-dropdown-item v-if="isTrash" @click="restoreMessages([rightClickEmail.emailId])">
+            <div class="right-dropdown-item">
+              <Icon icon="carbon:reset-alt" width="19" height="19" />
+              <span>{{t('restoreMail')}}</span>
+            </div>
+          </el-dropdown-item>
+          <el-dropdown-item v-if="canDelete" @click="rightDelete(rightClickEmail.emailId)">
             <template #default>
               <div class="right-dropdown-item">
                 <Icon icon="uiw:delete" width="16" height="20" style="margin-left: 1px;margin-right: 3px" />
-                <span>{{t('delete')}}</span>
+                <span>{{t(deleteLabel)}}</span>
               </div>
             </template>
           </el-dropdown-item>
@@ -264,7 +284,7 @@
       </div>
       <div class="rc-dialog-footer">
         <el-button size="small" :disabled="organizing" @click="moveMessages(null)">{{ t('removeFolder') }}</el-button>
-        <el-button size="small" :disabled="organizing" @click="createGroup('folder')">{{ t('createFolder') }}</el-button>
+        <el-button v-if="hasPerm('folder:add')" size="small" :disabled="organizing" @click="createGroup('folder')">{{ t('createFolder') }}</el-button>
       </div>
     </el-dialog>
 
@@ -290,7 +310,7 @@
 <script setup>
 import {Icon} from "@iconify/vue";
 import skeletonBlock from "@/components/email-scroll/skeleton/index.vue"
-import {computed, onActivated, reactive, ref, watch, nextTick, onMounted, onUnmounted } from "vue";
+import {computed, onActivated, onDeactivated, reactive, ref, watch, nextTick, onMounted, onUnmounted } from "vue";
 import {useEmailStore} from "@/store/email.js";
 import {useUiStore} from "@/store/ui.js";
 import {useSettingStore} from "@/store/setting.js";
@@ -303,8 +323,12 @@ import { useScroll, useEventListener } from '@vueuse/core'
 import {callWriter} from "@/utils/writer-utils.js";
 import {useFolderStore} from "@/store/folder.js";
 import {useTagStore} from "@/store/tag.js";
-import { createMailGroup } from '@/utils/mail-group.js';
+import { createTag } from '@/utils/mail-group.js';
 import {ElMessage, ElMessageBox} from "element-plus";
+import ActionTip from '@/components/email-scroll/action-tip.vue';
+import { useMailActions } from '@/composables/useMailActions.js';
+import { hasPerm } from '@/perm/perm.js';
+import { trimMailSearch } from '@/utils/mail-search.js';
 
 const props = defineProps({
   getEmailList: Function,
@@ -355,6 +379,7 @@ const props = defineProps({
     type: Boolean,
     default: false
   },
+  searchParams: { type: Object, default: () => ({}) },
   highlightText: {
     type: String,
     default: ''
@@ -367,10 +392,19 @@ const {t} = useI18n()
 const settingStore = useSettingStore()
 const uiStore = useUiStore();
 const emailStore = useEmailStore();
+const { changeMail, restoreMail, moveMessages: moveToFolder } = useMailActions();
+const isTrash = computed(() => props.type === 'trash')
+const canOrganize = computed(() => ['email', 'send', 'star'].includes(props.type))
+const canDelete = computed(() => props.type === 'all-email' ? hasPerm('all-email:delete')
+    : props.type === 'draft' || hasPerm('email:delete'))
+const deleteLabel = computed(() => isTrash.value ? 'deletePermanently' : canOrganize.value ? 'moveToTrash' : 'delete')
+let active = true
+let invalidated = false
 const loading = ref(false);
 const followLoading = ref(false);
 const noLoading = ref(false);
 const emailList = reactive([])
+const selectedReceived = computed(() => emailList.filter(row => row.checked && row.type === 0).map(row => row.emailId))
 const expandList = reactive([])
 const total = ref(0);
 const checkAll = ref(false);
@@ -436,11 +470,19 @@ defineExpose({
 })
 
 onActivated(() => {
+  active = true
+  if (invalidated) {
+    invalidated = false
+    refreshList()
+    return
+  }
   requestAnimationFrame(() => {
     const index = scrollTop / itemHeight.value
     scrollbarRef.value?.scrollTo(index);
   })
 })
+
+onDeactivated(() => { active = false })
 
 onMounted(() => {
   timer = setInterval(() => {
@@ -538,10 +580,29 @@ watch(
 );
 
 
-watch(() => emailStore.deleteIds, () => {
-  if (emailStore.deleteIds) {
-    deleteEmail(emailStore.deleteIds)
+function invalidateList() {
+  if (active) refreshList()
+  else invalidated = true
+}
+
+watch(() => emailStore.mailChange, change => {
+  if (!change || props.type === 'draft') return
+  if (change.action === 'move') {
+    if (isTrash.value || props.type === 'all-email') invalidateList()
+    else deleteEmail(change.ids)
+  } else if (change.action === 'restore') {
+    if (isTrash.value) deleteEmail(change.ids)
+    else invalidateList()
+  } else if (change.action === 'trashDelete' || change.action === 'physics') {
+    deleteEmail(change.ids)
+    if (props.type === 'all-email' && change.action === 'trashDelete') invalidateList()
+  } else if (change.action === 'moveToFolder' && (props.type === 'email' || props.type === 'send')) {
+    invalidateList()
   }
+})
+
+watch(() => emailStore.organizationRevision, () => {
+  if (props.grouped) invalidateList()
 })
 
 watch(() => emailStore.cancelStarEmailId, () => {
@@ -635,10 +696,7 @@ async function moveMessages(folderId) {
   const ids = groupIds.value
   organizing.value = true
   try {
-    await emailStore.moveMessages(ids, folderId)
-    showFolderDialog.value = false
-    if (props.grouped) refreshList()
-    ElMessage.success(t(groupBatch.value ? 'batchMoveSuccess' : 'folderUpdated'))
+    if (await moveToFolder(folderId, ids)) showFolderDialog.value = false
   } catch {} finally {
     organizing.value = false
   }
@@ -654,7 +712,6 @@ async function changeTag(tag) {
     await emailStore.changeTags(ids, [tag], mode)
     if (props.grouped) {
       showTagDialog.value = false
-      refreshList()
     }
     if (batch) {
       showTagDialog.value = false
@@ -666,7 +723,12 @@ async function changeTag(tag) {
 }
 
 function createGroup(kind) {
-  return createMailGroup(kind, t)
+  if (kind === 'folder') {
+    showFolderDialog.value = false
+    uiStore.openFolderEditor(null, groupIds.value)
+    return
+  }
+  return createTag(t)
 }
 
 function updateHasScrollbar() {
@@ -698,30 +760,25 @@ const accountShow = computed(() => {
   return uiStore.accountShow && settingStore.settings.manyEmail === 0
 })
 
-function starChange(email) {
-
-  if (!email.isStar) {
-
-    if (!props.allowStar) return;
-
-    email.isStar = 1;
-    props.starAdd(email.emailId).then(() => {
-      email.isStar = 1;
-      props.starSuccess(email)
-    }).catch(e => {
-      console.error(e)
-      email.isStar = 0
-    })
-  } else {
-
-    email.isStar = 0;
-    props.starCancel(email.emailId).then(() => {
-      email.isStar = 0;
+const togglingStars = new Set()
+async function starChange(email) {
+  const id = email.emailId
+  if ((!email.isStar && !props.allowStar) || togglingStars.has(id)) return
+  togglingStars.add(id)
+  try {
+    const starred = email.isStar ? 0 : 1
+    await (starred ? props.starAdd?.(id) : props.starCancel?.(id))
+    email.isStar = starred
+    emailStore.updateMessages([id], message => { message.isStar = starred })
+    if (starred) {
+      emailStore.addStarEmailId = id
+      props.starSuccess?.(email)
+    } else {
+      emailStore.cancelStarEmailId = id
       props.cancelSuccess?.(email)
-    }).catch(e => {
-      console.error(e)
-      email.isStar = 1;
-    })
+    }
+  } catch {} finally {
+    togglingStars.delete(id)
   }
 }
 
@@ -729,52 +786,49 @@ function changeAccountShow() {
   uiStore.accountShow = !uiStore.accountShow;
 }
 
-const handleRead = () => {
-  const emailIds = getSelectedMailsIds();
-  props.emailRead?.(emailIds).then(() => localRead(emailIds)).catch(() => {});
-}
-
-function emailRead(emailId) {
-  props.emailRead?.([emailId]).then(() => localRead([emailId])).catch(() => {});
-}
-
-function localRead(emailIds) {
-  emailIds.forEach(emailId => {
-    const index = emailList.findIndex(email => email.emailId === emailId);
-    if (index > -1) {
-      emailList[index].unread = EmailUnreadEnum.READ;
-      emailList[index].checked = false;
+let markingRead = false
+async function setReadState(ids, unread) {
+  if (markingRead || !ids.length || !props.emailRead) return
+  markingRead = true
+  try {
+    await props.emailRead(ids, unread)
+    for (const id of ids) emailStore.markListRead(id, unread)
+    const marked = new Set(ids)
+    for (const row of emailList) {
+      if (!marked.has(row.emailId)) continue
+      row.unread = unread
+      row.checked = false
     }
-  })
+  } catch {} finally {
+    markingRead = false
+  }
+}
+
+function toggleRead(email) {
+  const unread = email.unread === EmailUnreadEnum.UNREAD ? EmailUnreadEnum.READ : EmailUnreadEnum.UNREAD
+  void setReadState([email.emailId], unread)
+}
+
+async function restoreMessages(ids) {
+  try {
+    await restoreMail(ids)
+  } catch {}
+}
+
+function restoreSelection() {
+  return restoreMessages(getSelectedMailsIds())
+}
+
+async function deleteMessages(ids, confirmKey) {
+  if (!canDelete.value || !props.emailDelete) return
+  const action = props.type === 'all-email' ? 'physics' : isTrash.value ? 'trashDelete' : 'move'
+  try {
+    await changeMail(action, ids, props.emailDelete, confirmKey)
+  } catch {}
 }
 
 function rightDelete(emailId) {
-
-  if (props.type === 'all-email') {
-    ElMessageBox.confirm(t('delOneEmailConfirm'), {
-      confirmButtonText: t('confirm'),
-      cancelButtonText: t('cancel'),
-      type: 'warning'
-    }).then(() => {
-      props.emailDelete([emailId]).then(() => {
-        ElMessage({
-          message: t('delSuccessMsg'),
-          type: 'success',
-          plain: true
-        })
-        emailStore.deleteIds = [emailId];
-      })
-    })
-    return;
-  }
-  props.emailDelete([emailId]).then(() => {
-    ElMessage({
-      message: t('delSuccessMsg'),
-      type: 'success',
-      plain: true
-    })
-    emailStore.deleteIds = [emailId];
-  })
+  return deleteMessages([emailId], props.type === 'all-email' || isTrash.value ? 'delOneEmailConfirm' : undefined)
 }
 
 function handleSearch(type, value) {
@@ -799,41 +853,28 @@ async function copyCode(code) {
   }
 }
 
-function handleDelete() {
-  ElMessageBox.confirm(t('delEmailsConfirm'), {
-    confirmButtonText: t('confirm'),
-    cancelButtonText: t('cancel'),
-    type: 'warning'
-  }).then(() => {
-
-    if (props.type === 'draft') {
-      const draftIds = getSelectedDraftsIds();
-      emit('delete-draft', draftIds);
-      return;
-    }
-
-    const emailIds = getSelectedMailsIds();
-    props.emailDelete(emailIds).then(() => {
-      ElMessage({
-        message: t('delSuccessMsg'),
-        type: 'success',
-        plain: true
-      })
-      emailStore.deleteIds = emailIds;
+async function handleDelete() {
+  if (props.type !== 'draft') return deleteMessages(getSelectedMailsIds(), isTrash.value || props.type === 'all-email'
+      ? 'delEmailsConfirm' : 'moveToTrashConfirm')
+  try {
+    await ElMessageBox.confirm(t('delEmailsConfirm'), {
+      confirmButtonText: t('confirm'), cancelButtonText: t('cancel'), type: 'warning'
     })
-  })
+    emit('delete-draft', getSelectedDraftsIds())
+  } catch {}
 }
 
 function deleteEmail(emailIds) {
-  emailIds.forEach(emailId => {
-    emailList.forEach((item, index) => {
-      if (emailId === item.emailId) {
-        emailList.splice(index, 1);
-      }
-    })
-  })
-  if (emailList.length < queryParam.size && !noLoading.value) {
-    getEmailList()
+  const ids = new Set(emailIds)
+  let removed = 0
+  for (let index = emailList.length - 1; index >= 0; index--) {
+    if (!ids.has(emailList[index].emailId)) continue
+    emailList.splice(index, 1)
+    removed++
+  }
+  if (removed) {
+    total.value = Math.max(0, (total.value ?? 0) - removed)
+    if (emailList.length < queryParam.size && !noLoading.value) invalidateList()
   }
 }
 
@@ -958,7 +999,8 @@ function getEmailList(refresh = false) {
   }
   const version = ++requestVersion
 
-  let emailId = emailList.length > 0 ? emailList.at(-1).emailId : 0;
+  let emailId = emailList.at(-1)?.emailId ?? 0;
+  const createTime = refresh ? undefined : emailList.at(-1)?.createTime;
 
   reqLock = true
 
@@ -983,7 +1025,7 @@ function getEmailList(refresh = false) {
   }
   let start = Date.now();
 
-  return props.getEmailList(emailId, queryParam.size).then(async data => {
+  return props.getEmailList(emailId, queryParam.size, createTime).then(async data => {
     let end = Date.now();
     let duration = end - start;
     if (duration < 300 && !emailId) {
@@ -1043,22 +1085,34 @@ function handleList(list) {
     };
 
     if (email.isDel) {
-      email.isDelContent = t('selectDeleted');
+      email.isDelContent = t(email.isDel === 2 ? 'trash' : 'selectDeleted');
     }
     email.statusIcon = statusIconMap[email.status];
     applyHighlight(email);
   })
 }
 
+const highlightField = computed(() => props.searchParams.type)
+
 function applyHighlight(email) {
-  email.nameHtml = renderHighlight(email.name);
-  email.subjectHtml = renderHighlight(email.subject);
-  email.listHtml = renderHighlight(email.listText || email.text);
-  email.userEmailHtml = renderHighlight(email.userEmail);
-  email.accountEmailHtml = renderHighlight(email.type === 0 ? email.toEmail : email.sendEmail);
+  const field = highlightField.value
+  const draft = props.type === 'draft'
+  if (field === 'senderAddress') {
+    email.nameHtml = renderHighlight(email.sendEmail, 'senderAddress')
+  } else if (draft && field !== 'sender') {
+    email.nameHtml = renderHighlight(email.receiveEmail?.join(','), 'recipientAddress')
+  } else if (field === 'recipientAddress') {
+    email.nameHtml = renderHighlight(email.toEmail, 'recipientAddress')
+  } else {
+    email.nameHtml = renderHighlight(email.name, 'sender')
+  }
+  email.subjectHtml = renderHighlight(email.subject, 'subject')
+  email.listHtml = renderHighlight(email.listText || email.text, 'content')
+  email.userEmailHtml = renderHighlight(email.userEmail, 'user')
+  email.accountEmailHtml = renderHighlight(email.type === 0 ? email.toEmail : email.sendEmail, 'account')
 }
 
-watch(() => props.highlightText, () => {
+watch([() => props.searchParams.text, () => props.searchParams.type], () => {
   emailList.forEach(applyHighlight);
 })
 
@@ -1093,10 +1147,10 @@ function escapeHtml(value) {
       .replace(/"/g, '&quot;')
 }
 
-function renderHighlight(value) {
+function renderHighlight(value, field) {
   const text = value == null ? '' : String(value)
   if (!text) return '\u200B'
-  const keyword = props.highlightText?.trim()
+  const keyword = trimMailSearch(props.highlightText || (field === highlightField.value ? props.searchParams.text : ''))
   if (!keyword) return escapeHtml(text)
   const pattern = new RegExp(keyword.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
   let html = ''
@@ -1664,4 +1718,12 @@ ul {
   flex-shrink: 0;
 }
 
+.mail-action {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+}
 </style>

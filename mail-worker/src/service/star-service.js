@@ -5,15 +5,18 @@ import BizError from '../error/biz-error';
 import { and, desc, eq, lt, sql, inArray } from 'drizzle-orm';
 import email from '../entity/email';
 import { emailListColumns, emailBriefColumns } from '../lib/email-list-columns';
-import { isDel } from '../const/entity-const';
+import { emailConst, isDel } from '../const/entity-const';
 import { t } from '../i18n/i18n'
 import account from '../entity/account';
 const starService = {
 
 	async add(c, params, userId) {
 		const { emailId } = params;
-		const email = await emailService.selectById(c, emailId, userId);
-		if (!email) {
+		const owned = await orm(c).select({ id: email.emailId }).from(email)
+			.innerJoin(account, and(eq(account.accountId, email.accountId), eq(account.userId, email.userId)))
+			.where(and(eq(email.emailId, emailId), eq(email.userId, userId), eq(account.isDel, isDel.NORMAL),
+				inArray(email.isDel, [isDel.NORMAL, emailConst.TRASH]))).get();
+		if (!owned) {
 			throw new BizError(t('starNotExistEmail'));
 		}
 		const exist = await orm(c).select().from(star).where(
@@ -56,6 +59,7 @@ const starService = {
 					eq(star.userId, userId),
 					eq(email.isDel, isDel.NORMAL),
 					eq(account.isDel, isDel.NORMAL),
+					...emailService.mailSearchFilters(params, userId),
 					emailId ? lt(star.emailId, emailId) : undefined))
 			.groupBy(email.emailId)
 			.orderBy(desc(email.emailId))

@@ -164,13 +164,10 @@ import {register} from "@/request/login.js";
 import {websiteConfig} from "@/request/setting.js";
 import {isEmail} from "@/utils/verify-utils.js";
 import {useSettingStore} from "@/store/setting.js";
-import {useAccountStore} from "@/store/account.js";
-import {useUserStore} from "@/store/user.js";
 import {useUiStore} from "@/store/ui.js";
 import {Icon} from "@iconify/vue";
 import {cvtR2Url} from "@/utils/convert.js";
-import {loginUserInfo} from "@/request/my.js";
-import {syncPermissionRoutes} from "@/perm/perm.js";
+import {initUser} from '@/init/init.js'
 import {clearClientSession} from "@/utils/client-session.js";
 import {useI18n} from "vue-i18n";
 import {oauthBindUser, oauthLinuxDoLogin, oauthGithubLogin, oauthGoogleLogin} from "@/request/ouath.js";
@@ -178,8 +175,6 @@ import {reloadTurnstileScript} from "@/utils/turnstile-script.js";
 import loading from "@/components/loading/index.vue";
 
 const {t} = useI18n();
-const accountStore = useAccountStore();
-const userStore = useUserStore();
 const uiStore = useUiStore();
 const settingStore = useSettingStore();
 const route = useRoute();
@@ -388,7 +383,7 @@ async function oauthGetUser() {
       return;
     }
 
-    saveToken(data.token);
+    return saveToken(data.token);
   }).catch(() => {
     oauthLoading.value = false
   })
@@ -447,7 +442,7 @@ function bind() {
 
   bindLoading.value = true
   oauthBindUser(form).then(data => {
-    saveToken(data.token)
+    return saveToken(data.token)
   }).catch(() => {
     bindLoading.value = false
   })
@@ -503,15 +498,11 @@ async function saveToken(token) {
   clearClientSession()
   localStorage.setItem('token', token)
   refreshWebsiteConfig()
-  const user = await loginUserInfo().catch(error => {
+  await initUser().catch(error => {
     if (localStorage.getItem('token') === token) clearClientSession()
     throw error
   })
   if (localStorage.getItem('token') !== token) return
-  accountStore.currentAccountId = user.account.accountId;
-  accountStore.currentAccount = user.account;
-  userStore.user = user;
-  syncPermissionRoutes(router, user.permKeys);
   await router.replace({name: 'layout'})
   uiStore.showNotice()
   oauthLoading.value = false;

@@ -4,9 +4,13 @@ import BizError from '../error/biz-error';
 import { t } from '../i18n/i18n';
 import { positiveId } from '../utils/mail-ids';
 
-export default function mailGroupService(table, id, { idKey, appearance, defaultAppearance, nameRequired, nameExists, missing }) {
+export default function mailGroupService(table, id, { idKey, appearance, defaultAppearance, nameRequired, nameExists, missing, insensitive = false, mayAdd, nextSort }) {
+	function nameMatches(name) {
+		return insensitive ? sql`${table.name} COLLATE NOCASE = ${name}` : eq(table.name, name);
+	}
+
 	function byName(db, userId, name) {
-		return db.select().from(table).where(and(eq(table.userId, userId), eq(table.name, name)))
+		return db.select().from(table).where(and(eq(table.userId, userId), nameMatches(name)))
 			.orderBy(asc(id)).limit(1);
 	}
 
@@ -25,10 +29,10 @@ export default function mailGroupService(table, id, { idKey, appearance, default
 		return value;
 	}
 
-	function insert(db, userId, name, value) {
+	function insert(c, db, userId, name, value) {
 		return db.insert(table).select(sql`
-			SELECT NULL, ${userId}, ${name}, ${value}, 0, CURRENT_TIMESTAMP
-			WHERE ${notExists(byName(db, userId, name))}
+			SELECT NULL, ${userId}, ${name}, ${value}, ${nextSort?.(db, userId) ?? 0}, CURRENT_TIMESTAMP
+			WHERE ${and(notExists(byName(db, userId, name)), mayAdd?.(c, db, userId))}
 		`).onConflictDoNothing().returning().get();
 	}
 
@@ -43,8 +47,13 @@ export default function mailGroupService(table, id, { idKey, appearance, default
 		},
 
 		async add(c, params, userId) {
-			const row = await insert(orm(c), userId, nameValue(params.name), appearanceValue(params[appearance]));
-			if (!row) throw new BizError(t(nameExists), 409);
+			const db = orm(c);
+			const name = nameValue(params.name);
+			const row = await insert(c, db, userId, name, appearanceValue(params[appearance]));
+			if (!row) {
+				if (!mayAdd || await byName(db, userId, name).get()) throw new BizError(t(nameExists), 409);
+				throw new BizError(t('folderLimit'), 403);
+			}
 			return row;
 		},
 
@@ -61,7 +70,7 @@ export default function mailGroupService(table, id, { idKey, appearance, default
 
 			if (Object.keys(values).length) {
 				const nameAvailable = values.name === undefined ? undefined
-					: or(eq(table.name, values.name), notExists(byName(db, userId, values.name)));
+					: or(nameMatches(values.name), notExists(byName(db, userId, values.name)));
 				const updated = await db.update(table).set(values).where(and(owner, nameAvailable)).returning({ id }).get();
 				if (updated) return;
 			}
@@ -73,7 +82,10 @@ export default function mailGroupService(table, id, { idKey, appearance, default
 		async getOrCreateByName(c, userId, value, decoration) {
 			const name = nameValue(value);
 			const db = orm(c);
-			return await insert(db, userId, name, appearanceValue(decoration)) ?? await byName(db, userId, name).get();
+			const group = await insert(c, db, userId, name, appearanceValue(decoration))
+				?? await byName(db, userId, name).get();
+			if (!group && mayAdd) throw new BizError(t('folderLimit'), 403);
+			return group;
 		}
 	};
 }

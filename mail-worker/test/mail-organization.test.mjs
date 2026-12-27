@@ -11,7 +11,7 @@ test('clean install and repeat initialization preserve permissions and the one s
 	assert.equal(sqlite.prepare('SELECT count(*) AS n FROM setting').get().n, 1);
 	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM perm WHERE perm_key LIKE 'ai:%'").get().n, 5);
 	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM account WHERE email = 'admin@example.test'").get().n, 1);
-	assert.ok(sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_email_owner_folder'").get());
+	assert.ok(sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_email_folder'").get());
 });
 
 test('partial historical schema upgrades preserve values, owners, links and mail IDs', async t => {
@@ -102,6 +102,6 @@ test('AI routes require their own permissions and keep request languages separat
 		request('/ai/classify', { ...options, language: 'zh-CN' }),
 		request('/ai/tag', { ...options, language: 'en-US' })
 	]);
-	assert.deepEqual(zh, { code: 403, message: '权限不足' });
-	assert.deepEqual(en, { code: 403, message: 'Unauthorized' });
+	assert.deepEqual(zh, { code: 403, message: '没有操作权限' });
+	assert.deepEqual(en, { code: 403, message: "You don't have permission to perform this action." });
 });
