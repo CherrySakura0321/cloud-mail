@@ -16,8 +16,8 @@ app.post('/ai/chat', async (c) => {
 app.post('/ai/classify', async (c) => {
 	const { emailId } = await c.req.json();
 	const userId = userContext.getUserId(c);
-	const emailRow = await emailService.selectById(c, emailId);
-	if (!emailRow || emailRow.userId !== userId) {
+	const emailRow = await emailService.selectById(c, emailId, userId);
+	if (!emailRow) {
 		return c.json(result.fail(t('emailNotExist')), 404);
 	}
 	const classifyResult = await aiService.classifyEmail(c, {
@@ -36,8 +36,8 @@ app.post('/ai/classify', async (c) => {
 app.post('/ai/tag', async (c) => {
 	const { emailId } = await c.req.json();
 	const userId = userContext.getUserId(c);
-	const emailRow = await emailService.selectById(c, emailId);
-	if (!emailRow || emailRow.userId !== userId) {
+	const emailRow = await emailService.selectById(c, emailId, userId);
+	if (!emailRow) {
 		return c.json(result.fail(t('emailNotExist')), 404);
 	}
 	const tagResult = await aiService.tagEmail(c, {
@@ -53,7 +53,7 @@ app.post('/ai/tag', async (c) => {
 			tagIds.push(tagRow.tagId);
 			tagList.push(tagRow);
 		}
-		await emailTagService.setTags(c, emailId, tagIds);
+		await emailTagService.set(c, userId, { emailId, tagIds, mode: 'add' });
 	}
 	return c.json(result.ok(tagList));
 });

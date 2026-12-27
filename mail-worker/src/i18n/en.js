@@ -67,6 +67,8 @@ const en = {
 	tagNameExists: 'Tag name already exists',
 	tagNotExist: 'Tag does not exist',
 	emailNotExist: 'Email does not exist',
+	mailGroupNameTooLong: 'Use 50 characters or fewer for the name',
+	invalidMailSelection: 'Invalid selection of messages, folders or tags',
 	emptyBotToken: 'Please verify that you are human',
 	botVerifyFail: 'Bot verification failed, please try again',
 	authExpired: 'Authentication has expired. Please sign in again',
@@ -125,14 +127,7 @@ const en = {
 		'AI 自动分类': 'AI Auto Classify',
 		'AI 标签': 'AI Tag',
 		'AI 自动标签': 'AI Auto Tag'
-	},
-	folderNameRequired: 'Folder name cannot be empty',
-	folderNameExists: 'Folder name already exists',
-	folderNotExist: 'Folder does not exist',
-	tagNameRequired: 'Tag name cannot be empty',
-	tagNameExists: 'Tag name already exists',
-	tagNotExist: 'Tag does not exist',
-	emailNotExist: 'Email does not exist'
+	}
 };
 
 export default en;

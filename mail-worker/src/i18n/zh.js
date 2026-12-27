@@ -60,6 +60,8 @@ const zh = {
 	noOsUpBack: '对象存储未配置不能上传背景',
 	noOsDomainUpBack: '对象存储域名未配置不能上传背景',
 	starNotExistEmail: '星标的邮件不存在',
+	mailGroupNameTooLong: '名称不能超过 50 个字符',
+	invalidMailSelection: '选择的邮件、文件夹或标签无效',
 	emptyBotToken: '需要进行人机验证',
 	botVerifyFail: '人机验证失败,请重试',
 	authExpired: '身份认证失效,请重新登录',

@@ -188,7 +188,7 @@ export async function email(message, env, ctx) {
 							const tagRow = await tagService.getOrCreateByName({ env }, userId, tagItem.name, tagItem.color);
 							tagIds.push(tagRow.tagId);
 						}
-						await emailTagService.addTags({ env }, emailRow.emailId, tagIds);
+						await emailTagService.set({ env }, userId, { emailId: emailRow.emailId, tagIds, mode: 'add' });
 					}
 				}
 			} catch (e) {

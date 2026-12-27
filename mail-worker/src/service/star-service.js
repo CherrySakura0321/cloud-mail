@@ -6,18 +6,14 @@ import { and, desc, eq, lt, sql, inArray } from 'drizzle-orm';
 import email from '../entity/email';
 import { emailListColumns, emailBriefColumns } from '../lib/email-list-columns';
 import { isDel } from '../const/entity-const';
-import attService from "./att-service";
 import { t } from '../i18n/i18n'
-import proxyService from './proxy-service';
+import account from '../entity/account';
 const starService = {
 
 	async add(c, params, userId) {
 		const { emailId } = params;
-		const email = await emailService.selectById(c, emailId);
+		const email = await emailService.selectById(c, emailId, userId);
 		if (!email) {
-			throw new BizError(t('starNotExistEmail'));
-		}
-		if (email.userId !== userId) {
 			throw new BizError(t('starNotExistEmail'));
 		}
 		const exist = await orm(c).select().from(star).where(
@@ -43,42 +39,30 @@ const starService = {
 	},
 
 	async list(c, params, userId) {
-		let { emailId, size, full } = params;
-		emailId = Number(emailId) || 0;
-		size = Number(size);
-		full = Number(full) === 1;
+		const emailId = Number(params.emailId) || 0;
+		const size = Math.min(50, Math.max(1, Math.trunc(Number(params.size) || 10)));
+		const full = Number(params.full) === 1;
 		const columns = full ? emailListColumns : emailBriefColumns;
 
 		const list = await orm(c).select({
 			isStar: sql`1`.as('isStar'),
-			starId: star.starId,
+			starId: sql`min(${star.starId})`,
 			...columns
 		}).from(star)
-			.leftJoin(email, eq(email.emailId, star.emailId))
+			.innerJoin(email, and(eq(email.emailId, star.emailId), eq(email.userId, star.userId)))
+			.innerJoin(account, and(eq(account.accountId, email.accountId), eq(account.userId, email.userId)))
 			.where(
 				and(
 					eq(star.userId, userId),
 					eq(email.isDel, isDel.NORMAL),
+					eq(account.isDel, isDel.NORMAL),
 					emailId ? lt(star.emailId, emailId) : undefined))
-			.orderBy(desc(star.emailId))
+			.groupBy(email.emailId)
+			.orderBy(desc(email.emailId))
 			.limit(size)
 			.all();
 
-		if (full) {
-			const emailIds = list.map(item => item.emailId);
-			const attsList = await attService.selectByEmailIds(c, emailIds);
-			list.forEach(emailRow => {
-				emailRow.attList = attsList.filter(attsRow => attsRow.emailId === emailRow.emailId);
-			});
-			// 星标完整查询同样走图片代理改写。
-			await proxyService.rewriteList(c, list);
-		} else {
-			list.forEach(emailRow => {
-				emailRow.listText = emailService.toListText(emailRow);
-				delete emailRow.text;
-				delete emailRow.content;
-			});
-		}
+		await emailService.populateMailboxList(c, list, full);
 
 		return { list };
 	},
