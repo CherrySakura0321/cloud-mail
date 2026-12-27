@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { dbInit, fixture } from './fixture.mjs';
 
 test('clean install and repeat initialization preserve permissions and the one settings row', async t => {
-	const { init, sqlite, request } = fixture(t);
+	const { env, init, sqlite, request } = fixture(t);
+	env.password = 'fixture-administrator-password';
 	assert.equal((await request('/init/wrong-secret')).status, 403);
 	await init();
 	await init();
 	assert.equal(sqlite.prepare('SELECT count(*) AS n FROM setting').get().n, 1);
 	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM perm WHERE perm_key LIKE 'ai:%'").get().n, 5);
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM account WHERE email = 'admin@example.test'").get().n, 1);
 	assert.ok(sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_email_owner_folder'").get());
 });
 

@@ -14,7 +14,7 @@ Remotes: `origin` = the user's fork (CherrySakura0321/cloud-mail), `upstream` = 
 ## Critical Rules
 
 - **Never commit or push without explicit permission.** Pushing to the `main` branch triggers the GitHub Actions workflow (`.github/workflows/deploy-cloudflare.yml`) which **deploys to Cloudflare automatically**. Deployment = push to remote.
-- `pnpm test` inside `mail-worker` is **a deploy command**, not a test runner — it runs `wrangler deploy --config wrangler-test.toml` and pushes to Cloudflare. Do not run it casually.
+- `pnpm test` runs isolated Node.js tests. `pnpm deploy:test` sends a test deployment to Cloudflare and requires explicit authorization.
 
 ## Commands
 
@@ -23,6 +23,7 @@ Backend (run inside `mail-worker/`):
 ```bash
 pnpm install
 pnpm dev        # wrangler dev (wrangler-dev.toml) on http://127.0.0.1:8787
+pnpm test       # Node 24, isolated SQLite fixtures
 pnpm deploy     # wrangler deploy (production config; prefer letting CI deploy)
 ```
 
@@ -37,7 +38,7 @@ pnpm build      # vite build --mode release → outputs to ../mail-worker/dist
 Full-stack local dev: start `pnpm dev` in `mail-worker` and `pnpm dev` in `mail-vue` simultaneously; the frontend dev server talks to the local worker.
 
 Notes:
-- There is no working test suite. `mail-worker/vitest.config.js` references a nonexistent `wrangler.jsonc` and `test/index.spec.js` is unused boilerplate ("Hello World worker").
+- The default test suite exercises Hono routes with an in-memory SQLite database. The local browser and D1 smoke scripts under `mail-worker/test` accept built artifacts and close their local resources after each run.
 - `wrangler.toml` (production template, bindings commented out), `wrangler-dev.toml` (local dev), `wrangler-test.toml` (test deploy), `wrangler-action.toml` (CI template with `${...}` placeholders). Binding names (`db`, `kv`, `r2`, `ai`, `assets`) must not be renamed.
 - `wrangler.toml` `[build]` rebuilds the Vue app into `mail-worker/dist` on deploy; the worker serves it via the `assets` binding (`run_worker_first = true`, SPA fallback).
 
@@ -70,16 +71,16 @@ A single global middleware:
 
 - `exclude` list — public paths, no auth
 - `/public/*` — authenticated by a public API token stored in KV
-- everything else — JWT from the `Authorization` header, verified then matched against per-user auth info cached in KV; `c.set('user', ...)` for downstream handlers
-- `requirePerms` + `premKey` — route paths requiring a permission, and the mapping from permission keys (e.g. `user:delete`) to route paths. The admin account (`c.env.admin`) bypasses permission checks. **When adding a protected endpoint, add its path to both lists.**
+- everything else — the JWT and KV session token are checked alongside the user's current status and session version in D1. Downstream handlers receive the user through `c.get('user')`.
+- The permission map in `security.js` associates endpoints with role keys. The configured administrator bypasses permission checks. Register each endpoint that serves privileged data or actions.
 
 ### Database migrations (mail-worker/src/init/init.js)
 
-No migration tool — versioned functions (`v1_1DB` … `v3_3DB`) run raw `ALTER TABLE`/`CREATE` SQL, each tolerant of already-applied changes (errors are swallowed with a warning). New schema changes = add a new version function and call it from `init()`. Runs via `GET /api/init/:jwt_secret` after each deploy (CI calls it automatically).
+Initialization creates the base tables and applies additive migrations. Check existing columns with `PRAGMA table_info`, use D1 batches for related writes, and allow unexpected SQL failures to reach initialization. `GET /api/init/:jwt_secret` runs this sequence after deployment.
 
 ### i18n (both sides)
 
-Backend: i18next, dictionaries in `mail-worker/src/i18n/zh.js` / `en.js`, language from the `accept-language` header, fallback `zh`. Frontend: vue-i18n, dictionaries in `mail-vue/src/i18n/zh.js` / `en.js`. **User-facing strings must use i18n keys and be added to both zh and en on both sides** — hardcoded Chinese/English strings have been actively removed (see git history).
+Backend translations use a request-scoped i18next translator. The default language is English and `Accept-Language` selects Chinese when requested. Frontend translations use vue-i18n. Add user-facing strings to the Chinese and English dictionaries for the affected package.
 
 ### Frontend structure (mail-vue/src)
 

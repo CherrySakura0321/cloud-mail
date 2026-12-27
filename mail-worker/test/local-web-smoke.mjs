@@ -95,7 +95,7 @@ try {
     await page.getByRole('dialog').getByText('Fixture Tag', { exact: true }).click();
     await page.getByRole('dialog').getByText('Fixture Tag', { exact: true }).waitFor({ state: 'hidden' });
     assert.equal(sqlite.prepare('SELECT count(*) AS total FROM email_tag WHERE tag_id = 1').get().total, 2);
-    await page.getByRole('checkbox').first().check();
+    await page.locator('.email-container .header-actions label.el-checkbox').click();
     await page.getByTitle('Batch Tag', { exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: 'Remove Tag' }).click();
     await page.getByRole('dialog').getByText('Fixture Tag', { exact: true }).click();
