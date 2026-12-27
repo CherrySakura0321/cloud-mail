@@ -11,9 +11,6 @@ import roleService from '../service/role-service';
 import userService from '../service/user-service';
 import telegramService from '../service/telegram-service';
 import aiService from '../service/ai-service';
-import folderService from '../service/folder-service';
-import tagService from '../service/tag-service';
-import emailTagService from '../service/email-tag-service';
 import webhookService from '../service/webhook-service';
 import { notifyMailWs } from '../websocket/notify';
 
@@ -21,6 +18,7 @@ export async function email(message, env, ctx) {
 
 	try {
 
+		const setting = await settingService.query({ env });
 		const {
 			receive,
 			tgChatId,
@@ -39,27 +37,15 @@ export async function email(message, env, ctx) {
 			blackContent,
 			blackFrom,
 			aiCode,
-			aiCodeFilter,
-			aiClassify,
-			aiTag
-		} = await settingService.query({ env });
+			aiCodeFilter
+		} = setting;
 
 		if (receive === settingConst.receive.CLOSE) {
 			message.setReject('Service suspended');
 			return;
 		}
 
-		const reader = message.raw.getReader();
-		let content = '';
-
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			content += new TextDecoder().decode(value);
-		}
-
-		const email = await PostalMime.parse(content);
-
+		const email = await PostalMime.parse(message.raw);
 
 		const blockFlag = checkBlock(blackSubject, blackContent, blackFrom, email);
 
@@ -166,34 +152,12 @@ export async function email(message, env, ctx) {
 
 		emailRow = await emailService.completeReceive({ env }, account ? emailConst.status.RECEIVE : emailConst.status.NOONE, emailRow.emailId);
 
-		// AI 自动分类和打标
-		if (account && account.userId) {
-			try {
-				const userId = account.userId;
-				const emailData = { subject: email.subject, content: email.html, sendEmail: email.from.address, from: email.from };
-
-				if (aiService.shouldAutoClassify(aiClassify)) {
-					const classifyResult = await aiService.classifyEmail({ env }, emailData, userId);
-					if (classifyResult && classifyResult.folderName) {
-						const folderRow = await folderService.getOrCreateByName({ env }, userId, classifyResult.folderName);
-						await emailService.moveToFolder({ env }, { emailIds: String(emailRow.emailId), folderId: folderRow.folderId }, userId);
-					}
-				}
-
-				if (aiService.shouldAutoTag(aiTag)) {
-					const tagResult = await aiService.tagEmail({ env }, emailData, userId);
-					if (tagResult && tagResult.length > 0) {
-						const tagIds = [];
-						for (const tagItem of tagResult) {
-							const tagRow = await tagService.getOrCreateByName({ env }, userId, tagItem.name, tagItem.color);
-							tagIds.push(tagRow.tagId);
-						}
-						await emailTagService.set({ env }, userId, { emailId: emailRow.emailId, tagIds, mode: 'add' });
-					}
-				}
-			} catch (e) {
-				console.error('AI 自动分类/打标异常:', e);
-			}
+		if (account?.isDel === isDel.NORMAL && userRow?.userId) {
+			const organize = aiService.organizeIncoming({ env }, emailRow, userRow, setting).catch(() => {
+				console.warn('Automatic mail organization unavailable', { emailId: emailRow.emailId });
+			});
+			if (ctx) ctx.waitUntil(organize);
+			else await organize;
 		}
 
 		// 有账号才推个人收件箱；无人收件（无 account / userId=0）只推全部邮件。

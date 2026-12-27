@@ -1,112 +1,56 @@
 import reportDao from '../dao/report-dao';
 import kvConst from '../const/kv-const';
-import dayjs from 'dayjs';
-import { toUtc } from '../utils/date-uitil';
+import { monthWindow, reportTimeZone } from '../utils/report-calendar';
+import BizError from '../error/biz-error';
+import { t } from '../i18n/i18n';
+
+const statusNames = {
+	0: 'received', 1: 'sent', 2: 'delivered', 3: 'bounced',
+	4: 'complained', 5: 'delayed', 7: 'noRecipient', 8: 'failed'
+};
+
+function reportParams({ year, month, timeZone, scope = 'user' }, userId) {
+	year = Number(year);
+	month = Number(month);
+	if (!Number.isInteger(year) || year < 1970 || year > 9998 || !Number.isInteger(month) || month < 1 || month > 12 ||
+		!['user', 'admin'].includes(scope)) {
+		throw new BizError(t('invalidReportPeriod'), 400);
+	}
+	return { year, month, timeZone: reportTimeZone(timeZone), scope, userId };
+}
 
 const reportService = {
+	params: reportParams,
 
-	async getReport(c, params) {
-		const cacheKey = this.reportCacheKey(params);
-		const cache = await c.env.kv.get(cacheKey, { type: 'json' });
-
-		if (cache) {
-			return cache;
+	async getReport(c, params, { refresh = false } = {}) {
+		const { year, month, timeZone, scope, userId } = params;
+		const cacheKey = `${kvConst.REPORT_CACHE}v2:${scope}:${scope === 'admin' ? 'all' : userId}:${year}-${month}:${encodeURIComponent(timeZone)}`;
+		if (!refresh) {
+			const cached = await c.env.kv.get(cacheKey, { type: 'json' });
+			if (cached) return cached;
 		}
-
-		return await this.refreshReportCacheByKey(c, params);
-	},
-
-	async refreshReportCacheByKey(c, params) {
-		const data = await this.queryReport(c, params);
-		await c.env.kv.put(this.reportCacheKey(params), JSON.stringify(data), { expirationTtl: 3600 });
+		const window = monthWindow(year, month, timeZone);
+		const { stats, buckets, topSenders, topRecipients, statuses, accountBreakdown } = await reportDao.monthly(c, {
+			...window, scope, userId
+		});
+		const dayTrend = window.days.map(date => ({ date, received: 0, sent: 0 }));
+		const byDate = new Map(dayTrend.map(day => [day.date, day]));
+		const hourlyHeatmap = Array.from({ length: 24 }, (_, hour) => ({ hour, count: 0 }));
+		for (const bucket of buckets) {
+			const day = byDate.get(bucket.date);
+			if (day) {
+				day.received += bucket.received;
+				day.sent += bucket.sent;
+				hourlyHeatmap[bucket.hour].count += bucket.count;
+			}
+		}
+		const data = {
+			period: { year, month, daysInMonth: dayTrend.length, type: 'monthly' },
+			stats, dayTrend, topSenders, topRecipients, hourlyHeatmap, accountBreakdown,
+			statusBreakdown: Object.fromEntries(statuses.map(row => [statusNames[row.status] ?? `status_${row.status}`, row.count]))
+		};
+		await c.env.kv.put(cacheKey, JSON.stringify(data), { expirationTtl: 3600 });
 		return data;
-	},
-
-	async refreshReport(c, params) {
-		const cacheKey = this.reportCacheKey(params);
-		await c.env.kv.delete(cacheKey);
-		return await this.refreshReportCacheByKey(c, params);
-	},
-
-	reportCacheKey(params) {
-		const { year, month, scope, userId } = params;
-		return `${kvConst.REPORT_CACHE}${scope}:${userId}:${year}-${String(month).padStart(2, '0')}`;
-	},
-
-	async queryReport(c, params) {
-		const { userId, year, month, timeZone, scope } = params;
-		const admin = scope === 'admin';
-
-		const utcDate = toUtc().startOf('day');
-		const localDate = utcDate.tz(timeZone);
-		const utcDayjs = dayjs(utcDate.format('YYYY-MM-DD HH:mm:ss'));
-		const localDayjs = dayjs(localDate.format('YYYY-MM-DD HH:mm:ss'));
-		const diffHours = localDayjs.diff(utcDayjs, 'hour', true);
-
-		const daysInMonth = dayjs(`${year}-${month}-01`).daysInMonth();
-
-		const [
-			stats,
-			dayTrendRaw,
-			topSenders,
-			topRecipients,
-			hourlyHeatmapRaw,
-			statusBreakdownRaw,
-			accountBreakdownRaw
-		] = await Promise.all([
-			reportDao.monthlyEmailStats(c, userId, year, month, admin),
-			reportDao.monthlyDayTrend(c, userId, year, month, diffHours, admin),
-			reportDao.topSenders(c, userId, year, month, admin),
-			reportDao.topRecipients(c, userId, year, month, admin),
-			reportDao.hourlyHeatmap(c, userId, year, month, diffHours, admin),
-			reportDao.emailStatusBreakdown(c, userId, year, month, admin),
-			reportDao.accountBreakdown(c, userId, year, month, admin)
-		]);
-
-		const dayTrend = this.fillDays(dayTrendRaw, year, month, daysInMonth);
-		const hourlyHeatmap = this.fillHours(hourlyHeatmapRaw);
-
-		const statusMap = {
-			0: 'received', 1: 'sent', 2: 'delivered', 3: 'bounced',
-			4: 'complained', 5: 'delayed', 7: 'noRecipient', 8: 'failed'
-		};
-		const statusBreakdown = {};
-		for (const item of statusBreakdownRaw) {
-			const key = statusMap[item.status] || `status_${item.status}`;
-			statusBreakdown[key] = item.count;
-		}
-
-		return {
-			period: { year, month, daysInMonth, type: 'monthly' },
-			stats,
-			dayTrend,
-			topSenders,
-			topRecipients,
-			hourlyHeatmap,
-			statusBreakdown,
-			accountBreakdown: accountBreakdownRaw
-		};
-	},
-
-	fillDays(data, year, month, daysInMonth) {
-		const days = Array.from({ length: daysInMonth }, (_, i) => {
-			const date = `${year}-${String(month).padStart(2, '0')}-${String(i + 1).padStart(2, '0')}`;
-			const found = data.find(item => item.date === date);
-			return {
-				date,
-				received: found ? Number(found.received) : 0,
-				sent: found ? Number(found.sent) : 0
-			};
-		});
-		return days;
-	},
-
-	fillHours(data) {
-		const hours = Array.from({ length: 24 }, (_, i) => {
-			const found = data.find(item => item.hour === i);
-			return { hour: i, count: found ? found.count : 0 };
-		});
-		return hours;
 	}
 };
 

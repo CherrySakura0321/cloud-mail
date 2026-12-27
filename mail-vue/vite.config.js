@@ -13,6 +13,7 @@ export default defineConfig(({mode}) => {
             host: true,
             port: 3001,
             hmr: true,
+            fs: { allow: [__dirname, path.resolve(__dirname, '../shared')] },
         },
         base: env.VITE_STATIC_URL || '/',
         plugins: [vue(),

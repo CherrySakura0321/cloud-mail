@@ -46,71 +46,20 @@ const analysisDao = {
 		return results[0];
 	},
 
-	async userDayCount(c, diffHours) {
-		const { tzMod, tzBack } = this.tzModifiers(diffHours);
-		const { results } = await c.env.db.prepare(`
-            SELECT
-                DATE(create_time, '${tzMod}') AS date,
-                COUNT(*) AS total
-            FROM
-                user
-            WHERE
-                create_time >= datetime('now', '${tzMod}', 'start of day', '-15 days', '${tzBack}')
-                AND create_time < datetime('now', '${tzMod}', 'start of day', '${tzBack}')
-            GROUP BY
-                DATE(create_time, '${tzMod}')
-            ORDER BY
-                date ASC
-        `).all();
+	async dayCounts(c, days) {
+		const { results } = await c.env.db.prepare(`WITH days AS (
+			SELECT json_extract(value, '$.date') AS date,
+				json_extract(value, '$.start') AS starts_at,
+				json_extract(value, '$.end') AS ends_at
+			FROM json_each(?)
+		)
+		SELECT d.date,
+			(SELECT count(*) FROM user u WHERE u.create_time >= d.starts_at AND u.create_time < d.ends_at) AS users,
+			(SELECT count(*) FROM email e WHERE e.type = 0 AND e.status <> 6 AND e.create_time >= d.starts_at AND e.create_time < d.ends_at) AS received,
+			(SELECT count(*) FROM email e WHERE e.type = 1 AND e.status <> 6 AND e.create_time >= d.starts_at AND e.create_time < d.ends_at) AS sent
+		FROM days d ORDER BY d.date`).bind(JSON.stringify(days)).all();
 		return results;
-	},
-
-	async receiveDayCount(c, diffHours) {
-		const { tzMod, tzBack } = this.tzModifiers(diffHours);
-		const { results } = await c.env.db.prepare(`
-            SELECT
-                DATE(create_time, '${tzMod}') AS date,
-                COUNT(*) AS total
-            FROM
-                email
-            WHERE
-                type = 0
-                AND create_time >= datetime('now', '${tzMod}', 'start of day', '-15 days', '${tzBack}')
-                AND create_time < datetime('now', '${tzMod}', 'start of day', '${tzBack}')
-            GROUP BY
-                DATE(create_time, '${tzMod}')
-            ORDER BY
-                date ASC
-        `).all();
-		return results;
-	},
-
-	async sendDayCount(c, diffHours) {
-		const { tzMod, tzBack } = this.tzModifiers(diffHours);
-		const { results } = await c.env.db.prepare(`
-            SELECT
-                DATE(create_time, '${tzMod}') AS date,
-                COUNT(*) AS total
-            FROM
-                email
-            WHERE
-                type = 1
-                AND create_time >= datetime('now', '${tzMod}', 'start of day', '-15 days', '${tzBack}')
-                AND create_time < datetime('now', '${tzMod}', 'start of day', '${tzBack}')
-            GROUP BY
-                DATE(create_time, '${tzMod}')
-            ORDER BY
-                date ASC
-        `).all();
-		return results;
-	},
-
-	tzModifiers(diffHours) {
-		const tzMod = diffHours >= 0 ? `+${diffHours} hours` : `${diffHours} hours`;
-		const tzBack = (-diffHours) >= 0 ? `+${-diffHours} hours` : `${-diffHours} hours`;
-		return { tzMod, tzBack };
 	}
-
 };
 
 export default analysisDao;

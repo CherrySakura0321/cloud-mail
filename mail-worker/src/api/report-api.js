@@ -3,66 +3,18 @@ import reportService from '../service/report-service';
 import result from '../model/result';
 import BizError from '../error/biz-error';
 import permService from '../service/perm-service';
+import userContext from '../security/user-context';
+import { t } from '../i18n/i18n';
 
-async function checkAdminPerm(c, user) {
-	if (user.email === c.env.admin) {
-		return;
+async function report(c, input, refresh = false) {
+	if (!input || typeof input !== 'object') throw new BizError(t('invalidReportPeriod'), 400);
+	const user = userContext.getUser(c);
+	const params = reportService.params(input, user.userId);
+	if (params.scope === 'admin' && !await permService.has(c, user, 'analysis:query')) {
+		throw new BizError(t('unauthorized'), 403);
 	}
-	const permKeys = await permService.userPermKeys(c, user.userId);
-	if (!permKeys.includes('*') && !permKeys.includes('analysis:query')) {
-		throw new BizError('unauthorized', 403);
-	}
+	return c.json(result.ok(await reportService.getReport(c, params, { refresh })));
 }
 
-app.get('/report/data', async (c) => {
-	const user = c.get('user');
-	const { year, month, timeZone, scope } = c.req.query();
-
-	if (!year || !month) {
-		throw new BizError('year and month are required', 400);
-	}
-
-	const reportScope = scope === 'admin' ? 'admin' : 'user';
-
-	if (reportScope === 'admin') {
-		await checkAdminPerm(c, user);
-	}
-
-	const params = {
-		userId: user.userId,
-		year: parseInt(year),
-		month: parseInt(month),
-		timeZone: timeZone || 'UTC',
-		scope: reportScope
-	};
-
-	const data = await reportService.getReport(c, params);
-	return c.json(result.ok(data));
-});
-
-app.post('/report/refresh', async (c) => {
-	const user = c.get('user');
-	const body = await c.req.json();
-	const { year, month, scope } = body;
-
-	if (!year || !month) {
-		throw new BizError('year and month are required', 400);
-	}
-
-	const reportScope = scope === 'admin' ? 'admin' : 'user';
-
-	if (reportScope === 'admin') {
-		await checkAdminPerm(c, user);
-	}
-
-	const params = {
-		userId: user.userId,
-		year: parseInt(year),
-		month: parseInt(month),
-		timeZone: body.timeZone || 'UTC',
-		scope: reportScope
-	};
-
-	const data = await reportService.refreshReport(c, params);
-	return c.json(result.ok(data));
-});
+app.get('/report/data', c => report(c, c.req.query()));
+app.post('/report/refresh', async c => report(c, await c.req.json(), true));

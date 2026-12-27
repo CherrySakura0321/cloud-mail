@@ -1,4 +1,4 @@
-import { and, eq, exists, inArray, sql } from 'drizzle-orm';
+import { and, eq, exists, inArray, isNull, or, sql } from 'drizzle-orm';
 import orm from '../entity/orm';
 import folder from '../entity/folder';
 import email from '../entity/email';
@@ -33,7 +33,7 @@ const folderService = {
 		if (!deleted.length) throw new BizError(t('folderNotExist'), 404);
 	},
 
-	async move(c, { emailIds, folderId }, userId) {
+	async move(c, { emailIds, folderId }, userId, { onlyUnfiled = false } = {}) {
 		const ids = mailIds(emailIds);
 		const unfile = folderId == null || folderId === '' || folderId === 0 || folderId === '0';
 		const targetId = unfile ? 0 : positiveId(folderId, 'folderNotExist');
@@ -51,10 +51,12 @@ const folderService = {
 		const updated = await db.update(email).set({ folderId: targetId }).where(and(
 			eligible,
 			sql`${matching} = ${ids.length}`,
-			target ? exists(target) : undefined
+			target ? exists(target) : undefined,
+			onlyUnfiled ? or(isNull(email.folderId), eq(email.folderId, 0)) : undefined
 		)).returning({ emailId: email.emailId }).all();
 		if (!updated.length) {
 			if (target && !await target.get()) throw new BizError(t('folderNotExist'), 404);
+			if (onlyUnfiled) return;
 			throw new BizError(t('emailNotExist'), 404);
 		}
 	}
