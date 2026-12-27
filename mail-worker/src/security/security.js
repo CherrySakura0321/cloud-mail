@@ -1,12 +1,12 @@
 import BizError from '../error/biz-error';
 import constant from '../const/constant';
-import jwtUtils from '../utils/jwt-utils';
 import KvConst from '../const/kv-const';
 import dayjs from 'dayjs';
 import userService from '../service/user-service';
 import permService from '../service/perm-service';
 import { t } from '../i18n/i18n'
 import app from '../hono/hono';
+import { getAuthSession } from './auth-session';
 
 const publicPaths = new Set([
 	'/login',
@@ -36,7 +36,7 @@ const permissions = {
 	'user:set-status': ['/user/setStatus', '/user/restore'],
 	'user:set-type': ['/user/setType'],
 	'user:delete': ['/user/delete','/user/deleteAccount'],
-	'all-email:query': ['/allEmail/list','/allEmail/latest'],
+	'all-email:query': ['/allEmail/list', '/allEmail/latest', '/allEmail/detail'],
 	'all-email:delete': ['/allEmail/delete','/allEmail/batchDelete'],
 	'setting:query': ['/setting/query'],
 	'setting:set': ['/setting/set', '/setting/setBackground','/setting/deleteBackground','/setting/setBlacklist'],
@@ -67,29 +67,23 @@ app.use('*', async (c, next) => {
 		return next();
 	}
 
-	const jwt = c.req.header(constant.TOKEN_HEADER);
-	const session = await jwtUtils.verifyToken(c, jwt);
-	if (!session || session.gen !== constant.AUTH_GEN) {
+	const session = await getAuthSession(c, c.req.header(constant.TOKEN_HEADER));
+	if (!session) {
 		throw new BizError(t('authExpired'), 401);
 	}
-
-	const { userId, token } = session;
-	const authInfo = await c.env.kv.get(KvConst.AUTH_INFO + userId, { type: 'json' });
-	if (authInfo?.user?.userId !== userId || !authInfo.tokens?.includes(token)) {
-		throw new BizError(t('authExpired'), 401);
-	}
+	const { authInfo, user } = session;
 
 	const permission = routePermissions.get(path);
-	if (permission && !await permService.has(c, authInfo.user, permission)) {
+	if (permission && !await permService.has(c, user, permission)) {
 		throw new BizError(t('unauthorized'), 403);
 	}
 
 	if (!dayjs().isSame(authInfo.refreshTime, 'day')) {
 		authInfo.refreshTime = dayjs().toISOString();
-		await userService.updateUserInfo(c, userId);
-		await c.env.kv.put(KvConst.AUTH_INFO + userId, JSON.stringify(authInfo), { expirationTtl: constant.TOKEN_EXPIRE });
+		await userService.updateUserInfo(c, user.userId);
+		await c.env.kv.put(KvConst.AUTH_INFO + user.userId, JSON.stringify(authInfo), { expirationTtl: constant.TOKEN_EXPIRE });
 	}
 
-	c.set('user', authInfo.user);
+	c.set('user', user);
 	return next();
 });

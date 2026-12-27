@@ -94,6 +94,11 @@ const dbInit = {
 			all_receive: 'INTEGER NOT NULL DEFAULT 0',
 			sort: 'INTEGER NOT NULL DEFAULT 0'
 		});
+		await addColumns(db, 'user', {
+			session_version: 'INTEGER NOT NULL DEFAULT 0',
+			send_count_day: "TEXT NOT NULL DEFAULT ''"
+		}, [`UPDATE user SET send_count_day = date('now')
+			WHERE send_count_day = '' AND type IN (SELECT role_id FROM role WHERE send_type = 'day')`]);
 		await addColumns(db, 'email', { unread: 'INTEGER NOT NULL DEFAULT 0' }, ['UPDATE email SET unread = 1']);
 		await addColumns(db, 'email', {
 			code: "TEXT NOT NULL DEFAULT ''",
@@ -137,6 +142,10 @@ const dbInit = {
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				email_id INTEGER NOT NULL,
 				tag_id INTEGER NOT NULL
+			)`),
+			db.prepare(`CREATE TABLE IF NOT EXISTS mail_send_daily (
+				day TEXT PRIMARY KEY,
+				total INTEGER NOT NULL DEFAULT 0
 			)`)
 		]);
 		await addColumns(db, 'folder', { icon: "TEXT NOT NULL DEFAULT ''" });

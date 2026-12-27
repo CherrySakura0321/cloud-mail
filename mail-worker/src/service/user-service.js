@@ -2,7 +2,10 @@ import BizError from '../error/biz-error';
 import accountService from './account-service';
 import orm from '../entity/orm';
 import user from '../entity/user';
-import { and, asc, count, desc, eq, inArray, sql } from 'drizzle-orm';
+import { normalizeDomainList } from '../utils/domain-uitls';
+import { and, asc, count, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import role from '../entity/role';
+import { toUtc } from '../utils/date-uitil';
 import { emailConst, isDel, roleConst, settingConst, userConst } from '../const/entity-const';
 import kvConst from '../const/kv-const';
 import KvConst from '../const/kv-const';
@@ -12,7 +15,7 @@ import dayjs from 'dayjs';
 import permService from './perm-service';
 import roleService from './role-service';
 import emailUtils from '../utils/email-utils';
-import saltHashUtils from '../utils/crypto-utils';
+import verifyUtils from '../utils/verify-utils';
 import constant from '../const/constant';
 import { t } from '../i18n/i18n'
 import reqUtils from '../utils/req-utils';
@@ -21,6 +24,17 @@ import oauthService from "./oauth-service";
 import settingService from './setting-service';
 import starService from './star-service';
 import userContext from '../security/user-context';
+
+// Both registration and administrator recovery use the same owner-guarded mailbox write.
+function restorePrimaryMailbox(db, name, ownerQuery, values) {
+	return db.prepare(`
+		INSERT INTO account (email, user_id, name)
+		SELECT email, user_id, ? FROM user WHERE ${ownerQuery}
+		ON CONFLICT DO UPDATE SET is_del = ${isDel.NORMAL}
+		WHERE account.user_id = excluded.user_id
+		RETURNING account_id
+	`).bind(name, ...values);
+}
 
 const userService = {
 
@@ -38,9 +52,11 @@ const userService = {
 			userRow.email === c.env.admin ? Promise.resolve(['*']) : permService.userPermKeys(c, userId)
 		]);
 
+		if (account?.userId !== userId) throw new BizError(t('noUserAccount'), 404);
 		const user = {};
 		user.userId = userRow.userId;
-		user.sendCount = userRow.sendCount;
+		user.sendCount = roleRow?.sendType === roleConst.sendType.DAY && userRow.sendCountDay !== toUtc().format('YYYY-MM-DD')
+			? 0 : userRow.sendCount;
 		user.email = userRow.email;
 		user.account = account;
 		user.name = account.name;
@@ -117,7 +133,7 @@ const userService = {
 			await c.env.kv.delete(kvConst.AUTH_INFO + userId)
 			return;
 		}
-		await orm(c).update(user).set({ isDel: isDel.DELETE }).where(eq(user.userId, userId)).run();
+		await orm(c).update(user).set({ isDel: isDel.DELETE, sessionVersion: sql`${user.sessionVersion} + 1` }).where(eq(user.userId, userId)).run();
 		await c.env.kv.delete(kvConst.AUTH_INFO + userId)
 	},
 
@@ -292,11 +308,11 @@ const userService = {
 
 		await orm(c)
 			.update(user)
-			.set({ status })
+			.set({ status, sessionVersion: Number(status) === userConst.status.BAN ? sql`${user.sessionVersion} + 1` : undefined })
 			.where(eq(user.userId, userId))
 			.run();
 
-		if (status === userConst.status.BAN) {
+		if (Number(status) === userConst.status.BAN) {
 			await c.env.kv.delete(KvConst.AUTH_INFO + userId);
 		}
 	},
@@ -319,12 +335,39 @@ const userService = {
 
 	},
 
-	async incrUserSendCount(c, quantity, userId) {
+	async reserveSendCount(c, userId, roleRow, quantity) {
+		const { roleId, sendType, sendCount: limit } = roleRow;
+		if (!limit || ![roleConst.sendType.COUNT, roleConst.sendType.DAY].includes(sendType)) return null;
+		const day = sendType === roleConst.sendType.DAY ? toUtc().format('YYYY-MM-DD') : null;
+		const currentCount = day
+			? sql`CASE WHEN ${user.sendCountDay} = ${day} THEN ${user.sendCount} ELSE 0 END`
+			: user.sendCount;
+		const reserved = await orm(c).update(user).set({
+			sendCount: sql`(${currentCount}) + ${quantity}`,
+			sendCountDay: day ?? undefined
+		}).where(and(
+			eq(user.userId, userId), eq(user.type, roleId), eq(user.isDel, isDel.NORMAL),
+			eq(user.status, userConst.status.NORMAL), sql`(${currentCount}) + ${quantity} <= ${limit}`
+		)).returning({ id: user.userId }).get();
+		if (!reserved) {
+			const row = await this.selectById(c, userId);
+			if (!row || row.status !== userConst.status.NORMAL) throw new BizError(t('authExpired'), 401);
+			if (row.type !== roleId) throw new BizError(t('unauthorized'), 403);
+			const count = day && row.sendCountDay !== day ? 0 : row.sendCount;
+			const key = day ? (count >= limit ? 'daySendLimit' : 'daySendLack')
+				: (count >= limit ? 'totalSendLimit' : 'totalSendLack');
+			throw new BizError(t(key), 403);
+		}
+		return { userId, day };
+	},
+
+	async releaseSendCount(c, reservation, quantity) {
 		await orm(c).update(user).set({
-			sendCount: sql`${user.sendCount}
-	  +
-	  ${quantity}`
-		}).where(eq(user.userId, userId)).run();
+			sendCount: sql`max(0, ${user.sendCount} - ${quantity})`
+		}).where(and(
+			eq(user.userId, reservation.userId),
+			reservation.day ? eq(user.sendCountDay, reservation.day) : undefined
+		)).run();
 	},
 
 	async updateAllUserType(c, type, curType) {
@@ -336,126 +379,110 @@ const userService = {
 	},
 
 	async initAdmin(c) {
-		const email = c.env.admin;
-		const password = c.env.password;
-
-		if (!email || !password) {
-			return;
-		}
-
-		const exist = await userService.selectByEmailIncludeDel(c, email);
-		if (exist) {
-			return;
-		}
-
+		const { admin: email, password } = c.env;
+		if (!email || !password || await this.selectByEmailIncludeDel(c, email)) return;
 		const role = await roleService.selectDefaultRole(c);
-		const { salt, hash } = await cryptoUtils.hashPassword(password);
-		const userId = await userService.insert(c, {
-			email,
-			password: hash,
-			salt,
-			type: role?.roleId || 1
-		});
-		await userService.updateUserInfo(c, userId, true);
-		await accountService.insert(c, {
-			userId,
-			email,
-			name: emailUtils.getName(email)
-		});
+		if (!role) throw new BizError(t('roleNotExist'));
+		try {
+			const userId = await this.provision(c, { email, password, type: role.roleId, mode: 'bootstrap' });
+			await this.updateUserInfo(c, userId, true);
+		} catch (error) {
+			if (error.code !== 409 || !await this.selectByEmail(c, email)) throw error;
+		}
 	},
 
 	async add(c, params) {
-
-		let { email, type, password } = params;
-
-		if (!c.env.domain.includes(emailUtils.getDomain(email))) {
+		const email = typeof params.email === 'string' ? params.email.trim() : '';
+		const { password, type } = params;
+		if (!verifyUtils.isEmail(email) || !normalizeDomainList(c.env.domain).includes(emailUtils.getDomain(email).toLowerCase())) {
 			throw new BizError(t('notEmailDomain'));
 		}
-
-		if (password.length < 6) {
+		if (typeof password !== 'string' || password.length < 6) {
 			throw new BizError(t('pwdMinLength'));
 		}
+		const role = type === undefined ? await roleService.selectDefaultRole(c) : await roleService.selectById(c, type);
+		if (!role) throw new BizError(t('roleNotExist'));
 
-		const accountRow = await accountService.selectByEmailIncludeDel(c, email);
+		const userId = await this.provision(c, { email, password, type: role.roleId, mode: 'admin' });
+		await this.updateUserInfo(c, userId, true);
+	},
 
-		let isReactivated = false;
+	async provision(c, { email, password, type, regKeyId = 0, mode = 'register' }) {
+		const db = c.env.db;
+		const reservedForAdmin = c.env.admin && email.toLowerCase() === c.env.admin.toLowerCase();
+		if (reservedForAdmin && mode !== 'bootstrap') throw new BizError(t('isRegAccount'), 409);
 
-		if (accountRow && accountRow.isDel === isDel.DELETE) {
-			isReactivated = true;
+		const current = await this.selectByEmailIncludeDel(c, email);
+		const mailbox = await accountService.selectByEmailIncludeDel(c, email);
+		if ((mailbox && mailbox.userId !== current?.userId) || current?.isDel === isDel.NORMAL) {
+			throw new BizError(t('isRegAccount'), 409);
 		}
 
-		if (accountRow && !isReactivated) {
-			throw new BizError(t('isRegAccount'));
-		}
-
-		let role;
-		if (type === undefined) {
-			role = await roleService.selectDefaultRole(c);
-			type = role?.roleId;
-		} else {
-			role = await roleService.selectById(c, type);
-		}
-
-		if (!role) {
-			throw new BizError(t('roleNotExist'));
-		}
-
-		const { salt, hash } = await saltHashUtils.hashPassword(password);
-
-		let userId;
-
-		if (isReactivated) {
-			userId = await this.reactivateByEmail(c, email, hash, salt, type);
-			if (!userId) {
-				userId = await userService.insert(c, { email, password: hash, salt, type });
-				await accountService.insert(c, { userId: userId, email, type, name: emailUtils.getName(email) });
-			} else {
-				await accountService.restoreByEmail(c, email);
+		if (current) {
+			if (mode === 'admin' && c.get('user')?.email !== c.env.admin) throw new BizError(t('unauthorized'), 403);
+			if (mode === 'register' && (current.status !== userConst.status.NORMAL ||
+				!await cryptoUtils.verifyPassword(password, current.salt, current.password))) {
+				throw new BizError(t('reactivationPasswordRequired'), 403);
 			}
-		} else {
-			userId = await userService.insert(c, { email, password: hash, salt, type });
-			await accountService.insert(c, { userId: userId, email, type, name: emailUtils.getName(email) });
+			if (mode === 'oauth' || mode === 'bootstrap') throw new BizError(t('isDelUser'), 409);
 		}
 
-		await userService.updateUserInfo(c, userId, true);
+		const { hash, salt } = await cryptoUtils.hashPassword(password);
+		const name = emailUtils.getName(email);
+		const userWrite = current
+			? db.prepare(`UPDATE user SET password = ?, salt = ?, type = ?, is_del = ${isDel.NORMAL}, session_version = session_version + 1
+				WHERE user_id = ? AND is_del = ${isDel.DELETE} AND password = ? AND salt = ?
+				AND EXISTS (SELECT 1 FROM role WHERE role_id = ?)
+				AND NOT EXISTS (SELECT 1 FROM account WHERE email COLLATE NOCASE = ? AND user_id <> ?)
+				RETURNING user_id`).bind(hash, salt, type, current.userId, current.password, current.salt, type, email, current.userId)
+			: db.prepare(`INSERT INTO user (email, password, salt, type, reg_key_id)
+				SELECT ?, ?, ?, ?, ?
+				WHERE EXISTS (SELECT 1 FROM role WHERE role_id = ?)
+				AND NOT EXISTS (SELECT 1 FROM account WHERE email COLLATE NOCASE = ?)
+				ON CONFLICT DO NOTHING RETURNING user_id`).bind(email, hash, salt, type, regKeyId, type, email);
+
+		// The new salt selects only the owner inserted or reactivated by this batch.
+		const [written, account] = await db.batch([
+			userWrite,
+			restorePrimaryMailbox(db, name, 'email COLLATE NOCASE = ? AND salt = ? AND is_del = 0', [email, salt])
+		]);
+		if (!written.results.length || !account.results.length) throw new BizError(t('isRegAccount'), 409);
+		return written.results[0].user_id;
 	},
 
 	async resetDaySendCount(c) {
-		// 仅 UTC 0 点执行，便于配合每小时 cron
-		if (new Date().getUTCHours() !== 0) {
-			return;
-		}
-		const roleList = await roleService.selectByIdsAndSendType(c, 'email:send', roleConst.sendType.DAY);
-		const roleIds = roleList.map(action => action.roleId);
-		await orm(c).update(user).set({ sendCount: 0 }).where(inArray(user.type, roleIds)).run();
+		const now = toUtc();
+		if (now.hour() !== 0) return;
+		const day = now.format('YYYY-MM-DD');
+		const db = orm(c);
+		const dailyRoles = db.select({ id: role.roleId }).from(role).where(eq(role.sendType, roleConst.sendType.DAY));
+		await db.update(user).set({ sendCount: 0, sendCountDay: day })
+			.where(and(inArray(user.type, dailyRoles), lt(user.sendCountDay, day))).run();
 	},
 
 	async resetSendCount(c, params) {
 		await orm(c).update(user).set({ sendCount: 0 }).where(eq(user.userId, params.userId)).run();
 	},
 
-	async restore(c, params) {
-		const { userId, type } = params
-		await orm(c)
-			.update(user)
-			.set({ isDel: isDel.NORMAL })
-			.where(eq(user.userId, userId))
-			.run();
-		const userRow = await this.selectById(c, userId);
-		await accountService.restoreByEmail(c, userRow.email);
+	async restore(c, { userId, type }) {
+		const row = await this.selectByIdIncludeDel(c, userId);
+		if (!row) throw new BizError(t('notExistUser'), 404);
 
+		const db = c.env.db;
+		const mailboxIsAvailable = 'NOT EXISTS (SELECT 1 FROM account WHERE email COLLATE NOCASE = ? AND user_id <> ?)';
+		const query = `user_id = ? AND ${mailboxIsAvailable}`;
+		const values = [row.userId, row.email, row.userId];
+		const statements = [
+			db.prepare(`UPDATE user SET is_del = ${isDel.NORMAL} WHERE ${query} RETURNING user_id`).bind(...values),
+			restorePrimaryMailbox(db, emailUtils.getName(row.email), query, values)
+		];
 		if (type) {
-			await emailService.restoreByUserId(c, userId);
-			await accountService.restoreByUserId(c, userId);
+			for (const table of ['email', 'account']) {
+				statements.push(db.prepare(`UPDATE ${table} SET is_del = ${isDel.NORMAL} WHERE ${query}`).bind(...values));
+			}
 		}
-
-	},
-
-	async reactivateByEmail(c, email, password, salt, type) {
-		const userRow = await this.selectByEmailIncludeDel(c, email);
-		if (!userRow) return null;
-		await orm(c).update(user).set({ isDel: isDel.NORMAL, password, salt, type }).where(eq(user.userId, userRow.userId)).run();
-		return userRow.userId;
+		const [{ results }] = await db.batch(statements);
+		if (!results.length) throw new BizError(t('isRegAccount'), 409);
 	},
 
 	listByRegKeyId(c, regKeyId) {

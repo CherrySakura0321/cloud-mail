@@ -19,7 +19,8 @@ import roleService from './role-service';
 import user from '../entity/user';
 import starService from './star-service';
 import dayjs from 'dayjs';
-import kvConst from '../const/kv-const';
+import mailSendDaily from '../entity/mail-send-daily';
+import { toUtc } from '../utils/date-uitil';
 import { t } from '../i18n/i18n'
 import domainUtils from '../utils/domain-uitls';
 import account from "../entity/account";
@@ -318,6 +319,8 @@ const emailService = {
 			attachments = [] //附件
 		} = params;
 
+		receiveEmail = this.normalizeAddressList(receiveEmail);
+		if (!receiveEmail.length) throw new BizError(t('emptyReceiveEmail'), 400);
 		ccEmail = this.normalizeAddressList(ccEmail);
 		bccEmail = this.normalizeAddressList(bccEmail);
 		const takenAddress = new Set((receiveEmail || []).map(item => String(item).toLowerCase()));
@@ -337,7 +340,10 @@ const emailService = {
 		}
 
 		const userRow = await userService.selectById(c, userId);
+		if (!userRow) throw new BizError(t('authExpired'), 401);
 		const roleRow = await roleService.selectById(c, userRow.type);
+		const isAdmin = c.env.admin === userRow.email;
+		if (!isAdmin && !roleRow) throw new BizError(t('unauthorized'), 403);
 
 		// 分开发送不带抄送和密送。
 		const separate = params.manyType === 'divide';
@@ -347,14 +353,15 @@ const emailService = {
 		}
 		const copyCount = ccEmail.length + bccEmail.length;
 		const quotaCount = receiveEmail.length + copyCount;
+		if (quotaCount > 100) throw new BizError(t('recipientLimit'), 400);
 
 		//判断接收方是不是全部为站内邮箱
 		const allInternal = [...receiveEmail, ...ccEmail, ...bccEmail].every(email => {
-			const domain = '@' + emailUtils.getDomain(email);
+			const domain = '@' + emailUtils.getDomain(email).toLowerCase();
 			return domainList.includes(domain);
 		});
 
-		if (c.env.admin !== userRow.email) {
+		if (!isAdmin) {
 
 			//发件被禁用
 			if (roleRow.sendType === 'ban') {
@@ -368,32 +375,13 @@ const emailService = {
 
 		}
 
-		//如果不是管理员，权限设置了发送次数
-		if (c.env.admin !== userRow.email && roleRow.sendCount) {
-
-			if (userRow.sendCount >= roleRow.sendCount) {
-				if (roleRow.sendType === 'day') throw new BizError(t('daySendLimit'), 403);
-				if (roleRow.sendType === 'count') throw new BizError(t('totalSendLimit'), 403);
-			}
-
-			if (userRow.sendCount + quotaCount > roleRow.sendCount) {
-				if (roleRow.sendType === 'day') throw new BizError(t('daySendLack'), 403);
-				if (roleRow.sendType === 'count') throw new BizError(t('totalSendLack'), 403);
-			}
-
-		}
-
-		const accountRow = await accountService.selectById(c, accountId);
+		const accountRow = await accountService.selectById(c, accountId, userId);
 
 		if (!accountRow) {
 			throw new BizError(t('senderAccountNotExist'));
 		}
 
-		if (accountRow.userId !== userId) {
-			throw new BizError(t('sendEmailNotCurUser'));
-		}
-
-		if (c.env.admin !== userRow.email) {
+		if (!isAdmin) {
 			//用户没有这个域名的使用权限
 			if(!roleService.hasAvailDomainPerm(roleRow.availDomain, accountRow.email)) {
 				throw new BizError(t('noDomainPermSend'),403)
@@ -458,15 +446,16 @@ const emailService = {
 			}
 		}
 
-		// sendParams 用于渠道请求，saveParams 保留保存记录所需的账号、权限和附件数据。
+		const acceptedRecipients = new Set();
+		const accept = recipients => recipients.forEach(address => acceptedRecipients.add(address));
 		const context = {
-			separate, allInternal, useCloudflareEmail, resendToken, sendParams,
+			separate, resendToken, sendParams, accept,
 			saveParams: {
 				accountId, userId, name, subject, text, html,
 				sendEmail: accountRow.email,
 				ccEmail, bccEmail,
 				messageId: emailRow.messageId,
-				sendType, useCloudflareEmail, roleRow, r2Domain,
+				sendType, useCloudflareEmail, r2Domain,
 				imageDataList, attachments
 			}
 		};
@@ -481,42 +470,50 @@ const emailService = {
 			deliveries = this.sendResend(c, context);
 		}
 
-		const emailResults = [];
-		let sendError = '';
-
-		// 渠道每完成一组发送并保存记录后返回结果，后续发送失败仍保留已完成部分。
-		for await (const delivery of deliveries) {
-			if (delivery.error) {
-				sendError = delivery.error.message;
-				break;
+		const reservation = isAdmin ? null : await userService.reserveSendCount(c, userId, roleRow, quotaCount);
+		const emails = [];
+		let error = '';
+		try {
+			for await (const delivery of deliveries) {
+				if (delivery.error) {
+					error = delivery.error.message;
+					break;
+				}
+				emails.push(...delivery.emails);
 			}
-
-			emailResults.push(...delivery.emails);
+		} catch (cause) {
+			if (!separate) throw cause;
+			error = cause instanceof BizError ? cause.message : t('sendRecordFailed');
+		} finally {
+			const unused = quotaCount - acceptedRecipients.size - (acceptedRecipients.size ? copyCount : 0);
+			if (reservation && unused > 0) {
+				try {
+					await userService.releaseSendCount(c, reservation, unused);
+				} catch {
+					console.error('Send quota release failed', { userId, unused });
+				}
+			}
 		}
 
 		if (!separate) {
-			if (sendError) throw new BizError(sendError);
-			return emailResults;
+			if (error) throw new BizError(error);
+			return emails;
 		}
 
-		// 分开发送只返回尚未完成的收件人，供前端保留并重试。
-		const sentRecipients = emailResults.flatMap(item =>
-			JSON.parse(item.recipient).map(recipient => recipient.address)
-		);
 		return {
-			emails: emailResults,
-			failedRecipients: sendParams.receiveEmail.filter(address => !sentRecipients.includes(address)),
-			error: sendError
+			emails,
+			failedRecipients: sendParams.receiveEmail.filter(address => !acceptedRecipients.has(address)),
+			error
 		};
 	},
 
 	// 站内发送：普通发送共用一条发件记录，分开发送则每人一条，再写入站内收件箱。
-	async *sendInternal(c, { separate, sendParams, saveParams }) {
+	async *sendInternal(c, { separate, sendParams, saveParams, accept }) {
 		const recipientGroups = separate
 			? sendParams.receiveEmail.map(address => [address])
 			: [sendParams.receiveEmail];
 		for (const receiveEmail of recipientGroups) {
-			const emailResult = await this.saveSentEmail(c, { ...saveParams, receiveEmail });
+			const emailResult = await this.saveSentEmail(c, { ...saveParams, receiveEmail }, () => accept(receiveEmail));
 			const inboxAddresses = [...receiveEmail, ...sendParams.ccEmail, ...sendParams.bccEmail];
 			const emailRowList = await this.HandleOnSiteEmail(c, inboxAddresses, emailResult, emailResult.attList);
 			await this.forwardOnSiteEmail(c, emailRowList, { sendParams: { ...sendParams, receiveEmail } });
@@ -525,7 +522,7 @@ const emailService = {
 	},
 
 	// CF 发送：普通发送一次提交所有收件人，分开发送逐人调用并保存结果。
-	async *sendCloudflare(c, { separate, sendParams, saveParams }) {
+	async *sendCloudflare(c, { separate, sendParams, saveParams, accept }) {
 		const recipientGroups = separate
 			? sendParams.receiveEmail.map(address => [address])
 			: [sendParams.receiveEmail];
@@ -539,6 +536,7 @@ const emailService = {
 				yield { error: { message: error.message } };
 				return;
 			}
+			accept(receiveEmail);
 			const emailResult = await this.saveSentEmail(c, {
 				...saveParams, receiveEmail, providerId: result.data.id
 			});
@@ -547,7 +545,7 @@ const emailService = {
 	},
 
 	// Resend 分开发送一次最多提交 100 封独立邮件，普通发送仍调用单封接口。
-	async *sendResend(c, { separate, resendToken, sendParams, saveParams }) {
+	async *sendResend(c, { separate, resendToken, sendParams, saveParams, accept }) {
 		if (separate && sendParams.receiveEmail.length > 100) {
 			throw new BizError(t('resendRecipientLimit'));
 		}
@@ -569,28 +567,28 @@ const emailService = {
 			yield { error: result.error };
 			return;
 		}
+		accept(sendParams.receiveEmail);
 		// 严格校验模式下，批量返回的邮件 ID 按提交顺序对应各收件人。
 		const items = separate
 			? sendParams.receiveEmail.map((address, index) => ({
 				receiveEmail: [address], id: result.data.data[index].id
 			}))
 			: [{ receiveEmail: sendParams.receiveEmail, id: result.data?.id }];
-		const emails = [];
 		for (const item of items) {
-			emails.push(await this.saveSentEmail(c, {
+			const emailResult = await this.saveSentEmail(c, {
 				...saveParams, receiveEmail: item.receiveEmail, providerId: item.id
-			}));
+			});
+			yield { emails: [emailResult] };
 		}
-		yield { emails };
 	},
 
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
-	async saveSentEmail(c, params) {
+	async saveSentEmail(c, params, onSaved) {
 		const {
 			accountId, userId, name, subject, text, html, sendEmail, receiveEmail,
 			ccEmail = [], bccEmail = [],
 			providerId, messageId, sendType, useCloudflareEmail,
-			roleRow, r2Domain, attachments
+			r2Domain, attachments
 		} = params;
 		const imageDataList = params.imageDataList.map(item => ({
 			...item, contentId: `<${item.contentId.replace(/^<|>$/g, '')}>`
@@ -601,6 +599,8 @@ const emailService = {
 			status: useCloudflareEmail ? emailConst.status.DELIVERED : emailConst.status.SENT,
 			type: emailConst.type.SEND,
 			resendEmailId: providerId,
+			senderEmail: sendEmail,
+			toEmail: receiveEmail.join(', '),
 			recipient: JSON.stringify(receiveEmail.map(address => ({ address, name: '' }))),
 			cc: JSON.stringify(ccEmail.map(address => ({ address, name: '' }))),
 			bcc: JSON.stringify(bccEmail.map(address => ({ address, name: '' })))
@@ -610,11 +610,13 @@ const emailService = {
 			emailData.relation = messageId;
 		}
 		const deliveredCount = receiveEmail.length + ccEmail.length + bccEmail.length;
-		if (roleRow.sendCount && roleRow.sendType !== 'internal') {
-			await userService.incrUserSendCount(c, deliveredCount, userId);
-		}
-
-		const emailResult = await orm(c).insert(email).values(emailData).returning().get();
+		const db = orm(c);
+		const [[emailResult]] = await db.batch([
+			db.insert(email).values(emailData).returning(),
+			db.insert(mailSendDaily).values({ day: toUtc().format('YYYY-MM-DD'), total: deliveredCount })
+				.onConflictDoUpdate({ target: mailSendDaily.day, set: { total: sql`${mailSendDaily.total} + ${deliveredCount}` } })
+		]);
+		onSaved?.();
 
 		if (imageDataList.length > 0) {
 			await attService.saveArticleAtt(c, imageDataList, userId, accountId, emailResult.emailId);
@@ -626,17 +628,6 @@ const emailService = {
 
 		const attList = await attService.selectByEmailIds(c, [emailResult.emailId]);
 		emailResult.attList = attList;
-
-		const dateStr = dayjs().format('YYYY-MM-DD');
-		let daySendTotal = await c.env.kv.get(kvConst.SEND_DAY_COUNT + dateStr);
-
-		//记录每天发件次数统计
-		if (!daySendTotal) {
-			await c.env.kv.put(kvConst.SEND_DAY_COUNT + dateStr, JSON.stringify(deliveredCount), { expirationTtl: 60 * 60 * 24 });
-		} else  {
-			daySendTotal = Number(daySendTotal) + deliveredCount
-			await c.env.kv.put(kvConst.SEND_DAY_COUNT + dateStr, JSON.stringify(daySendTotal), { expirationTtl: 60 * 60 * 24 });
-		}
 
 		return emailResult;
 	},
@@ -1103,6 +1094,18 @@ const emailService = {
 		)).get();
 	},
 
+	async detail(c, value, userId) {
+		const row = await this.selectById(c, positiveId(value, 'emailNotExist'), userId);
+		if (!row) throw new BizError(t('emailNotExist'), 404);
+		await this.mailboxAccount(c, row.accountId, userId);
+		const starred = await orm(c).select({ id: star.starId }).from(star).where(and(
+			eq(star.emailId, row.emailId), eq(star.userId, userId)
+		)).get();
+		row.isStar = starred ? 1 : 0;
+		await this.populateMailboxList(c, [row], true);
+		return row;
+	},
+
 	async latest(c, params, userId) {
 		const accountId = positiveId(params.accountId, 'emptyAccountId');
 		const accountRow = await this.mailboxAccount(c, accountId, userId);
@@ -1257,6 +1260,16 @@ const emailService = {
 			item.listText = this.toListText(item);
 		}
 		return list;
+	},
+
+	async allDetail(c, value) {
+		const row = await orm(c).select({ ...emailListColumns, userEmail: user.email }).from(email)
+			.leftJoin(user, eq(user.userId, email.userId)).where(and(
+				eq(email.emailId, positiveId(value, 'emailNotExist')), ne(email.status, emailConst.status.SAVING)
+			)).get();
+		if (!row) throw new BizError(t('emailNotExist'), 404);
+		await this.emailAddAtt(c, [row]);
+		return row;
 	},
 
 	async emailAddAtt(c, list) {

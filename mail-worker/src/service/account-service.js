@@ -5,7 +5,7 @@ import userService from './user-service';
 import emailService from './email-service';
 import orm from '../entity/orm';
 import account from '../entity/account';
-import { and, asc, eq, gt, inArray, count, sql, ne, or, lt, desc } from 'drizzle-orm';
+import { and, asc, eq, exists, gt, inArray, count, sql, ne, or, lt, desc } from 'drizzle-orm';
 import {accountConst, isDel, settingConst} from '../const/entity-const';
 import settingService from './setting-service';
 import turnstileService from './turnstile-service';
@@ -17,9 +17,9 @@ const accountService = {
 
 	async add(c, params, userId) {
 
-		const { addEmailVerify , addEmail, manyEmail, addVerifyCount, minEmailPrefix, emailPrefixFilter } = await settingService.query(c);
-
-		let { email, token } = params;
+		const { addEmailVerify, addEmail, manyEmail, addVerifyCount, minEmailPrefix, emailPrefixFilter, domainList } = await settingService.query(c);
+		const email = typeof params.email === 'string' ? params.email.trim() : '';
+		const { token } = params;
 
 
 		if (!(addEmail === settingConst.addEmail.OPEN && manyEmail === settingConst.manyEmail.OPEN)) {
@@ -35,7 +35,7 @@ const accountService = {
 			throw new BizError(t('notEmail'));
 		}
 
-		if (!c.env.domain.includes(emailUtils.getDomain(email))) {
+		if (!domainList.includes('@' + emailUtils.getDomain(email).toLowerCase())) {
 			throw new BizError(t('notExistDomain'));
 		}
 
@@ -47,40 +47,27 @@ const accountService = {
 			throw new BizError(t('banEmailPrefix'));
 		}
 
-		let accountRow = await this.selectByEmailIncludeDel(c, email);
-
-		let isReactivated = false;
-
-		if (accountRow && accountRow.isDel === isDel.DELETE) {
-			isReactivated = true;
-		}
-
-		if (accountRow && !isReactivated) {
+		const existing = await this.selectByEmailIncludeDel(c, email);
+		if (existing && (existing.isDel === isDel.NORMAL || existing.userId !== userId)) {
 			throw new BizError(t('isRegAccount'));
 		}
 
-		if (email.includes('+')) {
-			const baseEmail = emailUtils.getBaseEmail(email);
+		const baseEmail = email.includes('+') ? emailUtils.getBaseEmail(email) : null;
+		if (baseEmail) {
 			const baseAccount = await this.selectByEmailIncludeDel(c, baseEmail);
-			if (!baseAccount || baseAccount.userId !== userId) {
+			if (baseAccount?.userId !== userId || baseAccount.isDel !== isDel.NORMAL) {
 				throw new BizError(t('notOwner'));
 			}
 		}
 
 		const userRow = await userService.selectById(c, userId);
+		if (!userRow) throw new BizError(t('authExpired'), 401);
 		const roleRow = await roleService.selectById(c, userRow.type);
+		const isAdmin = userRow.email === c.env.admin;
+		const limit = isAdmin ? 0 : Number(roleRow?.accountCount) || 0;
 
-		if (userRow.email !== c.env.admin) {
-
-			if (roleRow.accountCount > 0) {
-				const userAccountCount = await accountService.countUserAccount(c, userId)
-				if(userAccountCount >= roleRow.accountCount) throw new BizError(t('accountLimit'), 403);
-			}
-
-			if(!roleService.hasAvailDomainPerm(roleRow.availDomain, email)) {
-				throw new BizError(t('noDomainPermAdd'),403)
-			}
-
+		if (!isAdmin && (!roleRow || !roleService.hasAvailDomainPerm(roleRow.availDomain, email))) {
+			throw new BizError(t('noDomainPermAdd'), 403);
 		}
 
 		let addVerifyOpen = false
@@ -98,12 +85,21 @@ const accountService = {
 		}
 
 
-		if (isReactivated) {
-			await this.reactivateForUser(c, email, userId);
-			accountRow = await this.selectByEmailIncludeDel(c, email);
-		} else {
-			accountRow = await orm(c).insert(account).values({ email: email, userId: userId, name: emailUtils.getName(email) }).returning().get();
+		const added = await c.env.db.prepare(`INSERT INTO account (email, user_id, name)
+			SELECT ?, ?, ?
+			WHERE (? <= 0 OR (SELECT count(*) FROM account WHERE user_id = ? AND is_del = 0) < ?)
+			AND (? IS NULL OR EXISTS (SELECT 1 FROM account WHERE email COLLATE NOCASE = ? AND user_id = ? AND is_del = 0))
+			ON CONFLICT DO UPDATE SET is_del = 0
+			WHERE account.user_id = excluded.user_id AND account.is_del = 1
+			RETURNING account_id`).bind(
+			email, userId, emailUtils.getName(email), limit, userId, limit, baseEmail, baseEmail, userId
+		).first();
+		if (!added) {
+			if (limit > 0 && await this.countUserAccount(c, userId) >= limit) throw new BizError(t('accountLimit'), 403);
+			throw new BizError(t('isRegAccount'), 409);
 		}
+		const accountRow = await this.selectById(c, added.account_id, userId);
+		if (!accountRow) throw new BizError(t('noUserAccount'), 404);
 
 		if (addEmailVerify === settingConst.addEmailVerify.COUNT && !addVerifyOpen) {
 			const row = await verifyRecordService.increaseAddCount(c);
@@ -160,9 +156,10 @@ const accountService = {
 		let { accountId } = params;
 
 		const user = await userService.selectById(c, userId);
-		const accountRow = await this.selectById(c, accountId);
+		const accountRow = await this.selectById(c, accountId, userId);
 
-		if (accountRow.email === user.email) {
+		if (!accountRow || !user) throw new BizError(t('noUserAccount'), 404);
+		if (accountRow.email.toLowerCase() === user.email.toLowerCase()) {
 			throw new BizError(t('delMyAccount'));
 		}
 
@@ -182,10 +179,11 @@ const accountService = {
 			.run();
 	},
 
-	selectById(c, accountId) {
+	selectById(c, accountId, userId) {
 		return orm(c).select().from(account).where(
 			and(eq(account.accountId, accountId),
-				eq(account.isDel, isDel.NORMAL)))
+				eq(account.isDel, isDel.NORMAL),
+				userId == null ? undefined : eq(account.userId, userId)))
 			.get();
 	},
 
@@ -220,18 +218,6 @@ const accountService = {
 	async countUserAccount(c, userId) {
 		const { num } = await orm(c).select({num: count()}).from(account).where(and(eq(account.userId, userId),eq(account.isDel, isDel.NORMAL))).get();
 		return num;
-	},
-
-	async restoreByEmail(c, email) {
-		await orm(c).update(account).set({isDel: isDel.NORMAL}).where(sql`${account.email} COLLATE NOCASE = ${email}`).run();
-	},
-
-	async restoreByUserId(c, userId) {
-		await orm(c).update(account).set({isDel: isDel.NORMAL}).where(eq(account.userId, userId)).run();
-	},
-
-	async reactivateForUser(c, email, userId) {
-		await orm(c).update(account).set({ isDel: isDel.NORMAL, userId }).where(eq(account.email, email)).run();
 	},
 
 	async setName(c, params, userId) {
@@ -272,23 +258,28 @@ const accountService = {
 	},
 
 	async setAllReceive(c, params, userId) {
-		let a = null
 		const { accountId } = params;
-		const accountRow = await this.selectById(c, accountId);
-		if (accountRow.userId !== userId) {
-			return;
-		}
-		await orm(c).update(account).set({ allReceive: accountConst.allReceive.CLOSE }).where(eq(account.userId, userId)).run();
-		await orm(c).update(account).set({ allReceive: accountRow.allReceive ? 0 : 1 }).where(eq(account.accountId, accountId)).run();
+		const db = orm(c);
+		const owner = and(eq(account.userId, userId), eq(account.isDel, isDel.NORMAL));
+		const target = db.select({ id: account.accountId }).from(account).where(and(owner, eq(account.accountId, accountId)));
+		await db.update(account).set({
+			allReceive: sql`CASE WHEN ${account.accountId} = ${accountId}
+				THEN 1 - ${account.allReceive} ELSE ${accountConst.allReceive.CLOSE} END`
+		}).where(and(owner, exists(target))).run();
 	},
 
 	async setAsTop(c, params, userId) {
 		const { accountId } = params;
 		const userRow = await userService.selectById(c, userId);
 		const mainAccountRow = await accountService.selectByEmailIncludeDel(c, userRow.email);
+		const target = await this.selectById(c, accountId, userId);
+		if (!target || mainAccountRow?.userId !== userId) throw new BizError(t('noUserAccount'), 404);
 		let mainSort = mainAccountRow.sort === 0 ? 2 : mainAccountRow.sort + 1;
-		await orm(c).update(account).set({ sort: mainSort }).where(eq(account.accountId, mainAccountRow.accountId)).run();
-		await orm(c).update(account).set({ sort: mainSort - 1 }).where(and(eq(account.accountId, accountId),eq(account.userId,userId))).run();
+		const db = orm(c);
+		await db.batch([
+			db.update(account).set({ sort: mainSort }).where(and(eq(account.userId, userId), eq(account.accountId, mainAccountRow.accountId))),
+			db.update(account).set({ sort: mainSort - 1 }).where(and(eq(account.userId, userId), eq(account.accountId, target.accountId)))
+		]);
 	}
 };
 

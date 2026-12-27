@@ -8,9 +8,7 @@ import KvConst from '../const/kv-const';
 import constant from '../const/constant';
 import userContext from '../security/user-context';
 import verifyUtils from '../utils/verify-utils';
-import accountService from './account-service';
 import settingService from './setting-service';
-import saltHashUtils from '../utils/crypto-utils';
 import cryptoUtils from '../utils/crypto-utils';
 import turnstileService from './turnstile-service';
 import roleService from './role-service';
@@ -24,9 +22,10 @@ const loginService = {
 
 	async register(c, params, oauth = false) {
 
-		const { email, password, token, code } = params;
+		const { password, token, code } = params;
+		const email = typeof params.email === 'string' ? params.email.trim() : '';
 
-		let { regKey, register, registerVerify, regVerifyCount, minEmailPrefix, emailPrefixFilter } = await settingService.query(c)
+		let { regKey, register, registerVerify, regVerifyCount, minEmailPrefix, emailPrefixFilter, domainList } = await settingService.query(c)
 
 		if (oauth) {
 			registerVerify = settingConst.registerVerify.CLOSE;
@@ -53,15 +52,15 @@ const loginService = {
 			throw new BizError(t('emailLengthLimit'));
 		}
 
-		if (password.length > 30) {
+		if (typeof password === 'string' && password.length > 30) {
 			throw new BizError(t('pwdLengthLimit'));
 		}
 
-		if (password.length < 6) {
+		if (typeof password !== 'string' || password.length < 6) {
 			throw new BizError(t('pwdMinLength'));
 		}
 
-		if (!c.env.domain.includes(emailUtils.getDomain(email))) {
+		if (!domainList.includes('@' + emailUtils.getDomain(email).toLowerCase())) {
 			throw new BizError(t('notEmailDomain'));
 		}
 
@@ -69,49 +68,24 @@ const loginService = {
 		let regKeyId = 0
 
 		if (regKey === settingConst.regKey.OPEN) {
-			const result = await this.handleOpenRegKey(c, regKey, code)
+			const result = await this.handleOpenRegKey(c, code)
 			type = result?.type
 			regKeyId = result?.regKeyId
 		}
 
 		if (regKey === settingConst.regKey.OPTIONAL) {
-			const result = await this.handleOpenOptional(c, regKey, code)
+			const result = await this.handleOpenOptional(c, code)
 			type = result?.type
 			regKeyId = result?.regKeyId
 		}
 
-		const accountRow = await accountService.selectByEmailIncludeDel(c, email);
-
-		let isReactivated = false;
-
-		if (accountRow && accountRow.isDel === isDel.DELETE) {
-			isReactivated = true;
-		}
-
-		if (accountRow && !isReactivated) {
-			throw new BizError(t('isRegAccount'));
-		}
-
-		let defType = null
-
-		if (!type) {
-			const roleRow = await roleService.selectDefaultRole(c);
-			defType = roleRow.roleId
-		}
-
-
-		const roleRow = await roleService.selectById(c, type || defType);
-
-		if(!roleService.hasAvailDomainPerm(roleRow.availDomain, email)) {
-
-			if (type) {
-				throw new BizError(t('noDomainPermRegKey'),403)
+		let defType = type ? null : await this.useDefaultRole(c, email);
+		if (type) {
+			const role = await roleService.selectById(c, type);
+			if (!role) throw new BizError(t('roleNotExist'), 409);
+			if (!roleService.hasAvailDomainPerm(role.availDomain, email)) {
+				throw new BizError(t('noDomainPermRegKey'), 403);
 			}
-
-			if (defType) {
-				throw new BizError(t('noDomainPermReg'),403)
-			}
-
 		}
 
 		let regVerifyOpen = false
@@ -127,8 +101,6 @@ const loginService = {
 				await turnstileService.verify(c,token)
 			}
 		}
-
-		const { salt, hash } = await saltHashUtils.hashPassword(password);
 
 		let consumedCode = null
 		const usingRegKey = regKey !== settingConst.regKey.CLOSE && type
@@ -149,16 +121,7 @@ const loginService = {
 		let userId
 
 		try {
-			if (isReactivated) {
-				userId = await userService.reactivateByEmail(c, email, hash, salt, type || defType);
-				if (!userId) {
-					userId = await userService.insert(c, { email, regKeyId, password: hash, salt, type: type || defType });
-				}
-				await accountService.restoreByEmail(c, email);
-			} else {
-				userId = await userService.insert(c, { email, regKeyId, password: hash, salt, type: type || defType });
-				await accountService.insert(c, { userId: userId, email, name: emailUtils.getName(email) });
-			}
+			userId = await userService.provision(c, { email, password, type: type || defType, regKeyId, mode: oauth ? 'oauth' : 'register' });
 		} catch (error) {
 			if (consumedCode) {
 				await regKeyService.restoreCount(c, consumedCode)
@@ -177,11 +140,7 @@ const loginService = {
 
 	},
 
-	async registerVerify() {
-
-	},
-
-	async handleOpenRegKey(c, regKey, code) {
+	async handleOpenRegKey(c, code) {
 
 		if (!code) {
 			throw new BizError(t('emptyRegKey'));
@@ -206,13 +165,14 @@ const loginService = {
 
 	async useDefaultRole(c, email) {
 		const defaultRole = await roleService.selectDefaultRole(c)
+		if (!defaultRole) throw new BizError(t('roleNotExist'));
 		if (!roleService.hasAvailDomainPerm(defaultRole.availDomain, email)) {
 			throw new BizError(t('noDomainPermReg'), 403)
 		}
 		return defaultRole.roleId
 	},
 
-	async handleOpenOptional(c, regKey, code) {
+	async handleOpenOptional(c, code) {
 
 		if (!code) {
 			return null
@@ -261,16 +221,18 @@ const loginService = {
 			throw new BizError(t('isBanUser'));
 		}
 
-		if (!await cryptoUtils.verifyPassword(password, userRow.salt, userRow.password) && !noVerifyPwd) {
+		if (!noVerifyPwd && !await cryptoUtils.verifyPassword(password, userRow.salt, userRow.password)) {
 			throw new BizError(t('IncorrectPwd'));
 		}
 
 		const uuid = uuidv4();
-		const jwt = await JwtUtils.generateToken(c,{ userId: userRow.userId, token: uuid, gen: constant.AUTH_GEN });
+		const jwt = await JwtUtils.generateToken(c, {
+			userId: userRow.userId, token: uuid, gen: constant.AUTH_GEN, version: userRow.sessionVersion
+		});
 
 		let authInfo = await c.env.kv.get(KvConst.AUTH_INFO + userRow.userId, { type: 'json' });
 
-		if (authInfo && (authInfo.user.email === userRow.email)) {
+		if (authInfo?.user?.email === userRow.email && (authInfo.user.sessionVersion ?? 0) === userRow.sessionVersion) {
 
 			if (authInfo.tokens.length > 10) {
 				authInfo.tokens.shift();
@@ -282,7 +244,7 @@ const loginService = {
 
 			authInfo = {
 				tokens: [],
-				user: userRow,
+				user: { userId: userRow.userId, email: userRow.email, sessionVersion: userRow.sessionVersion },
 				refreshTime: dayjs().toISOString()
 			};
 
@@ -299,7 +261,9 @@ const loginService = {
 	async logout(c, userId) {
 		const token = await userContext.getToken(c);
 		const authInfo = await c.env.kv.get(KvConst.AUTH_INFO + userId, { type: 'json' });
+		if (!authInfo?.tokens) return;
 		const index = authInfo.tokens.findIndex(item => item === token);
+		if (index < 0) return;
 		authInfo.tokens.splice(index, 1);
 		await c.env.kv.put(KvConst.AUTH_INFO + userId, JSON.stringify(authInfo), { expirationTtl: constant.TOKEN_EXPIRE });
 	}
