@@ -89,6 +89,7 @@ const en = {
 	invalidAiUrl: 'Enter a valid HTTP or HTTPS AI API URL',
 	invalidAiResult: 'The AI provider returned an empty or invalid result',
 	aiProviderFailed: 'The AI provider could not complete the request',
+	aiStreamInterrupted: 'The AI provider ended the response before it was complete',
 	emptyReceiveEmail: 'Enter at least one recipient',
 	sendRecordFailed: 'Could not finish saving the send result',
 	emptyAiContent: 'AI operation content cannot be empty',

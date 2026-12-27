@@ -7,7 +7,6 @@ import { and, asc, count, desc, eq, inArray, lt, sql } from 'drizzle-orm';
 import role from '../entity/role';
 import { toUtc } from '../utils/date-uitil';
 import { emailConst, isDel, roleConst, settingConst, userConst } from '../const/entity-const';
-import kvConst from '../const/kv-const';
 import KvConst from '../const/kv-const';
 import cryptoUtils from '../utils/crypto-utils';
 import emailService from './email-service';
@@ -130,11 +129,11 @@ const userService = {
 		const { syncDelete } = await settingService.query(c);
 		if (syncDelete === settingConst.syncDelete.OPEN) {
 			await this.physicsDelete(c, { userIds: String(userId) });
-			await c.env.kv.delete(kvConst.AUTH_INFO + userId)
+			await c.env.kv.delete(KvConst.AUTH_INFO + userId)
 			return;
 		}
 		await orm(c).update(user).set({ isDel: isDel.DELETE, sessionVersion: sql`${user.sessionVersion} + 1` }).where(eq(user.userId, userId)).run();
-		await c.env.kv.delete(kvConst.AUTH_INFO + userId)
+		await c.env.kv.delete(KvConst.AUTH_INFO + userId)
 	},
 
 	async physicsDelete(c, params) {
@@ -348,7 +347,7 @@ const userService = {
 		}).where(and(
 			eq(user.userId, userId), eq(user.type, roleId), eq(user.isDel, isDel.NORMAL),
 			eq(user.status, userConst.status.NORMAL), sql`(${currentCount}) + ${quantity} <= ${limit}`
-		)).returning({ id: user.userId }).get();
+		)).returning({ version: user.sendCountVersion }).get();
 		if (!reserved) {
 			const row = await this.selectById(c, userId);
 			if (!row || row.status !== userConst.status.NORMAL) throw new BizError(t('authExpired'), 401);
@@ -358,7 +357,7 @@ const userService = {
 				: (count >= limit ? 'totalSendLimit' : 'totalSendLack');
 			throw new BizError(t(key), 403);
 		}
-		return { userId, day };
+		return { userId, day, version: reserved.version };
 	},
 
 	async releaseSendCount(c, reservation, quantity) {
@@ -366,16 +365,9 @@ const userService = {
 			sendCount: sql`max(0, ${user.sendCount} - ${quantity})`
 		}).where(and(
 			eq(user.userId, reservation.userId),
+			eq(user.sendCountVersion, reservation.version),
 			reservation.day ? eq(user.sendCountDay, reservation.day) : undefined
 		)).run();
-	},
-
-	async updateAllUserType(c, type, curType) {
-		await orm(c)
-			.update(user)
-			.set({ type })
-			.where(eq(user.type, curType))
-			.run();
 	},
 
 	async initAdmin(c) {
@@ -431,15 +423,16 @@ const userService = {
 		const name = emailUtils.getName(email);
 		const userWrite = current
 			? db.prepare(`UPDATE user SET password = ?, salt = ?, type = ?, is_del = ${isDel.NORMAL}, session_version = session_version + 1
-				WHERE user_id = ? AND is_del = ${isDel.DELETE} AND password = ? AND salt = ?
+				WHERE user_id = ? AND is_del = ${isDel.DELETE} AND password = ? AND salt = ? AND status = ?
 				AND EXISTS (SELECT 1 FROM role WHERE role_id = ?)
 				AND NOT EXISTS (SELECT 1 FROM account WHERE email COLLATE NOCASE = ? AND user_id <> ?)
-				RETURNING user_id`).bind(hash, salt, type, current.userId, current.password, current.salt, type, email, current.userId)
+				RETURNING user_id`).bind(hash, salt, type, current.userId, current.password, current.salt, current.status, type, email, current.userId)
 			: db.prepare(`INSERT INTO user (email, password, salt, type, reg_key_id)
 				SELECT ?, ?, ?, ?, ?
 				WHERE EXISTS (SELECT 1 FROM role WHERE role_id = ?)
 				AND NOT EXISTS (SELECT 1 FROM account WHERE email COLLATE NOCASE = ?)
-				ON CONFLICT DO NOTHING RETURNING user_id`).bind(email, hash, salt, type, regKeyId, type, email);
+				AND NOT EXISTS (SELECT 1 FROM user WHERE email COLLATE NOCASE = ?)
+				ON CONFLICT DO NOTHING RETURNING user_id`).bind(email, hash, salt, type, regKeyId, type, email, email);
 
 		// The new salt selects only the owner inserted or reactivated by this batch.
 		const [written, account] = await db.batch([
@@ -461,7 +454,10 @@ const userService = {
 	},
 
 	async resetSendCount(c, params) {
-		await orm(c).update(user).set({ sendCount: 0 }).where(eq(user.userId, params.userId)).run();
+		await orm(c).update(user).set({
+			sendCount: 0,
+			sendCountVersion: sql`${user.sendCountVersion} + 1`
+		}).where(eq(user.userId, params.userId)).run();
 	},
 
 	async restore(c, { userId, type }) {

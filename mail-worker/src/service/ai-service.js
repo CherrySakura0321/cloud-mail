@@ -85,13 +85,16 @@ async function runAi(c, config, messages, options, signal) {
 
 async function* providerChunks(source) {
 	if (source?.getReader) {
+		let finished = false;
 		for await (const data of readEventData(source)) {
 			if (data === '[DONE]') return;
 			const event = JSON.parse(data);
 			if (event.error) throw new BizError(t('aiProviderFailed'), 502);
+			if (event.done === true || event.choices?.[0]?.finish_reason) finished = true;
 			const chunk = providerText(event);
 			if (chunk) yield chunk;
 		}
+		if (!finished) throw new BizError(t('aiStreamInterrupted'), 502);
 		return;
 	}
 	if (typeof source?.[Symbol.asyncIterator] === 'function') {

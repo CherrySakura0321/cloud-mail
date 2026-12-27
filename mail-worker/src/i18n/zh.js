@@ -82,6 +82,7 @@ const zh = {
 	invalidAiUrl: '请输入有效的 HTTP 或 HTTPS AI API 地址',
 	invalidAiResult: 'AI 服务返回的结果为空或格式无效',
 	aiProviderFailed: 'AI 服务未能完成请求',
+	aiStreamInterrupted: 'AI 服务提前结束了响应',
 	emptyReceiveEmail: '请填写至少一个收件人',
 	sendRecordFailed: '保存发件结果失败',
 	emptyAiContent: 'AI 操作内容不能为空',

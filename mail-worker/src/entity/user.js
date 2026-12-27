@@ -17,6 +17,7 @@ const user = sqliteTable('user', {
 	sort: text('sort').default(0),
 	sendCount: integer('send_count').default(0),
 	sendCountDay: text('send_count_day').default('').notNull(),
+	sendCountVersion: integer('send_count_version').default(0).notNull(),
 	sessionVersion: integer('session_version').default(0).notNull(),
 	regKeyId: integer('reg_key_id').default(0).notNull(),
 	isDel: integer('is_del').default(0).notNull()

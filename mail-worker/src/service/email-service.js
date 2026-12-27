@@ -65,8 +65,8 @@ const emailService = {
 	},
 
 	async mailboxAccount(c, accountId, userId) {
-		const row = await accountService.selectById(c, accountId);
-		if (!row || row.userId !== userId) throw new BizError(t('noUserAccount'), 404);
+		const row = await accountService.selectById(c, accountId, userId);
+		if (!row) throw new BizError(t('noUserAccount'), 404);
 		return row;
 	},
 
@@ -1110,7 +1110,8 @@ const emailService = {
 		const accountId = positiveId(params.accountId, 'emptyAccountId');
 		const accountRow = await this.mailboxAccount(c, accountId, userId);
 		const allReceive = Number(params.allReceive ?? accountRow.allReceive) === 1;
-		const list = await orm(c).select({ ...emailListColumns }).from(email)
+		const full = Number(params.full ?? 1) === 1;
+		const list = await orm(c).select(full ? emailListColumns : emailBriefColumns).from(email)
 			.innerJoin(account, and(eq(account.accountId, email.accountId), eq(account.userId, email.userId)))
 			.where(and(
 				gt(email.emailId, Number(params.emailId) || 0),
@@ -1122,8 +1123,8 @@ const emailService = {
 				ne(email.status, emailConst.status.SAVING)
 			))
 			.orderBy(desc(email.emailId)).limit(50).all();
-		await this.populateMailboxList(c, list, true);
-		for (const item of list) item.listText = this.toListText(item);
+		await this.populateMailboxList(c, list, full);
+		if (full) for (const item of list) item.listText = this.toListText(item);
 		return list;
 	},
 
@@ -1243,8 +1244,9 @@ const emailService = {
 	async allEmailLatest(c, params) {
 
 		const { emailId } = params;
+		const full = Number(params.full ?? 1) === 1;
 
-		let list = await orm(c).select({ ...emailListColumns, userEmail: user.email }).from(email)
+		const list = await orm(c).select({ ...(full ? emailListColumns : emailBriefColumns), userEmail: user.email }).from(email)
 			.leftJoin(user, eq(email.userId, user.userId))
 			.where(
 				and(
@@ -1255,10 +1257,10 @@ const emailService = {
 			.orderBy(desc(email.emailId))
 			.limit(50);
 
-		await this.emailAddAtt(c, list);
-		for (const item of list) {
-			item.listText = this.toListText(item);
-		}
+		if (full) {
+			await this.emailAddAtt(c, list);
+			for (const item of list) item.listText = this.toListText(item);
+		} else this.applyListText(list);
 		return list;
 	},
 
@@ -1289,10 +1291,6 @@ const emailService = {
 
 		// 完整邮件查询：给附件后，把正文外链图改成 /proxy?url=。
 		await proxyService.rewriteList(c, list);
-	},
-
-	async restoreByUserId(c, userId) {
-		await orm(c).update(email).set({ isDel: isDel.NORMAL }).where(eq(email.userId, userId)).run();
 	},
 
 	async completeReceive(c, status, emailId) {

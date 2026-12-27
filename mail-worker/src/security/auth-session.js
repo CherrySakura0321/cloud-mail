@@ -13,11 +13,11 @@ export async function getAuthSession(c, jwt) {
 	const { userId, token, version = 0 } = session;
 	const [authInfo, current] = await Promise.all([
 		c.env.kv.get(KvConst.AUTH_INFO + userId, { type: 'json' }),
-		orm(c).select({ userId: user.userId, email: user.email }).from(user).where(and(
+		orm(c).select({ userId: user.userId, email: user.email, activeTime: user.activeTime }).from(user).where(and(
 			eq(user.userId, userId), eq(user.isDel, isDel.NORMAL),
 			eq(user.status, userConst.status.NORMAL), eq(user.sessionVersion, version)
 		)).get()
 	]);
 	if (!current || authInfo?.user?.userId !== userId || !authInfo.tokens?.includes(token)) return null;
-	return { authInfo, user: current };
+	return current;
 }

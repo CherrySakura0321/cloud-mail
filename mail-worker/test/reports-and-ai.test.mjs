@@ -71,4 +71,10 @@ test('AI forwards complete events with UTF-8 across chunks and returns stream er
 	const raw = await failed.text();
 	assert.match(raw, /"error":/);
 	assert.doesNotMatch(raw, /private upstream data|\[DONE]/);
+	env.ai = { async run() { return new Response('data: {"response":"unfinished"}\n\n').body; } };
+	const interrupted = await post({ action: 'reply', content: 'Reply context' });
+	const partial = await interrupted.text();
+	assert.match(partial, /unfinished/);
+	assert.match(partial, /"error":/);
+	assert.doesNotMatch(partial, /\[DONE]/);
 });

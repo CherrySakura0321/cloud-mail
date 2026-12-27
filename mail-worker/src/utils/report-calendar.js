@@ -27,12 +27,13 @@ export function monthWindow(year, month, timeZone) {
 	const intervals = [];
 	let segment = start.valueOf();
 	let minutes = offsetAt(segment);
+	const step = 6 * 3600000;
 	// Sample UTC time and locate any offset transition before grouping in SQLite.
-	for (let sample = segment + 3600000; sample < end.valueOf() + 3600000; sample += 3600000) {
+	for (let sample = segment + step; sample < end.valueOf() + step; sample += step) {
 		const next = Math.min(sample, end.valueOf() - 1000);
 		const offset = offsetAt(next);
 		if (offset === minutes) continue;
-		let left = Math.max(segment, sample - 3600000) / 1000;
+		let left = Math.max(segment, sample - step) / 1000;
 		let right = next / 1000;
 		while (right - left > 1) {
 			const middle = Math.floor((left + right) / 2);

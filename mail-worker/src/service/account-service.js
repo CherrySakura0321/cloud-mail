@@ -187,10 +187,6 @@ const accountService = {
 			.get();
 	},
 
-	async insert(c, params) {
-		await orm(c).insert(account).values({ ...params }).returning();
-	},
-
 	async insertList(c, list) {
 		await orm(c).insert(account).values(list).run();
 	},

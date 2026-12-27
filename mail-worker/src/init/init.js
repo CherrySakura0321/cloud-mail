@@ -96,7 +96,8 @@ const dbInit = {
 		});
 		await addColumns(db, 'user', {
 			session_version: 'INTEGER NOT NULL DEFAULT 0',
-			send_count_day: "TEXT NOT NULL DEFAULT ''"
+			send_count_day: "TEXT NOT NULL DEFAULT ''",
+			send_count_version: 'INTEGER NOT NULL DEFAULT 0'
 		}, [`UPDATE user SET send_count_day = date('now')
 			WHERE send_count_day = '' AND type IN (SELECT role_id FROM role WHERE send_type = 'day')`]);
 		await addColumns(db, 'email', { unread: 'INTEGER NOT NULL DEFAULT 0' }, ['UPDATE email SET unread = 1']);
@@ -187,7 +188,12 @@ const dbInit = {
 			db.prepare(`CREATE TRIGGER IF NOT EXISTS tr_email_tags_after_email_delete AFTER DELETE ON email
 				BEGIN DELETE FROM email_tag WHERE email_id = OLD.email_id; END`),
 			db.prepare(`CREATE TRIGGER IF NOT EXISTS tr_email_tags_after_tag_delete AFTER DELETE ON tag
-				BEGIN DELETE FROM email_tag WHERE tag_id = OLD.tag_id; END`)
+				BEGIN DELETE FROM email_tag WHERE tag_id = OLD.tag_id; END`),
+			db.prepare(`CREATE TRIGGER IF NOT EXISTS tr_mail_groups_after_user_delete AFTER DELETE ON user
+				BEGIN
+					DELETE FROM folder WHERE user_id = OLD.user_id;
+					DELETE FROM tag WHERE user_id = OLD.user_id;
+				END`)
 		]);
 
 		await seedAiPermissions(db);

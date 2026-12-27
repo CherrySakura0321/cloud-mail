@@ -67,21 +67,18 @@ app.use('*', async (c, next) => {
 		return next();
 	}
 
-	const session = await getAuthSession(c, c.req.header(constant.TOKEN_HEADER));
-	if (!session) {
+	const user = await getAuthSession(c, c.req.header(constant.TOKEN_HEADER));
+	if (!user) {
 		throw new BizError(t('authExpired'), 401);
 	}
-	const { authInfo, user } = session;
 
 	const permission = routePermissions.get(path);
 	if (permission && !await permService.has(c, user, permission)) {
 		throw new BizError(t('unauthorized'), 403);
 	}
 
-	if (!dayjs().isSame(authInfo.refreshTime, 'day')) {
-		authInfo.refreshTime = dayjs().toISOString();
+	if (!dayjs().isSame(user.activeTime, 'day')) {
 		await userService.updateUserInfo(c, user.userId);
-		await c.env.kv.put(KvConst.AUTH_INFO + user.userId, JSON.stringify(authInfo), { expirationTtl: constant.TOKEN_EXPIRE });
 	}
 
 	c.set('user', user);

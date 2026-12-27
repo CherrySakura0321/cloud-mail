@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fixture } from './fixture.mjs';
+const { default: userService } = await import('../src/service/user-service.js');
 
 test('reactivation requires the original owner and revokes older sessions', async t => {
 	const { init, request, sqlite } = fixture(t);
@@ -70,6 +71,13 @@ test('concurrent sends reserve daily quota and failed recipients release their r
 	assert.equal(partial.data.emails.length, 1);
 	assert.equal(sqlite.prepare('SELECT send_count AS n FROM user WHERE user_id = 1').get().n, 2);
 	assert.equal(sqlite.prepare('SELECT total FROM mail_send_daily').get().total, 2);
+	const context = { env };
+	const role = { roleId: 1, sendType: 'day', sendCount: 3 };
+	const oldReservation = await userService.reserveSendCount(context, 1, role, 1);
+	await userService.resetSendCount(context, { userId: 1 });
+	await userService.reserveSendCount(context, 1, role, 1);
+	await userService.releaseSendCount(context, oldReservation, 1);
+	assert.equal(sqlite.prepare('SELECT send_count AS n FROM user WHERE user_id = 1').get().n, 1);
 });
 
 test('deleting a role moves its users and disables invitations without erasing registration history', async t => {
@@ -83,6 +91,12 @@ test('deleting a role moves its users and disables invitations without erasing r
 		INSERT INTO role_perm (role_id, perm_id) VALUES (2, 3);
 	`);
 	const authorization = await session(1, env.admin);
+	const updated = await request('/role/set', { method: 'PUT', authorization, body: {
+		roleId: 2, name: 'Temporary', permIds: [14], banEmail: [], availDomain: [], isDefault: 1
+	} });
+	assert.equal(updated.code, 200, updated.message);
+	assert.equal(sqlite.prepare('SELECT is_default FROM role WHERE role_id = 2').get().is_default, 0);
+	assert.equal(sqlite.prepare('SELECT perm_id FROM role_perm WHERE role_id = 2').get().perm_id, 14);
 	assert.equal((await request('/role/delete?roleId=2', { method: 'DELETE', authorization })).code, 200);
 	assert.equal(sqlite.prepare('SELECT type FROM user WHERE user_id = 2').get().type, 1);
 	assert.equal(sqlite.prepare('SELECT count FROM reg_key WHERE rege_key_id = 3').get().count, 0);
