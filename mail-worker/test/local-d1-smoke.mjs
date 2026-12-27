@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import './fixture.mjs';
 import { seedAiPermissions } from '../src/init/permissions.js';
 import cryptoUtils from '../src/utils/crypto-utils.js';
+import { readEventData } from '../../shared/sse.mjs';
 
 const require = createRequire(import.meta.url);
 const { Miniflare, convertV4MiniflareOptions } = createRequire(require.resolve('wrangler/package.json'))('miniflare');
@@ -12,11 +13,41 @@ const scriptPath = resolve(process.argv[2]);
 const forkRef = process.argv[3] || '9af213b';
 const upstreamRef = process.argv[4] || 'c2115a4';
 const jwtSecret = 'isolated-local-d1-test';
+const aiUrl = 'https://ai.fixture.invalid/v1/chat/completions';
+const aiKey = 'fixture-ai-key';
+const aiModel = 'fixture-model';
+const aiRequests = [];
+let aiStatus = 200;
+
+async function mockAiGateway(request) {
+    const call = {
+        url: request.url, method: request.method,
+        authorized: request.headers.get('Authorization') === 'Bearer ' + aiKey
+    };
+    aiRequests.push(call);
+    if (request.url !== aiUrl) return new Response(null, { status: 502 });
+
+    const { model, stream } = await request.json();
+    call.model = model;
+    call.stream = stream === true;
+    if (aiStatus >= 300 && aiStatus < 400) {
+        return new Response(null, { status: aiStatus, headers: { Location: 'https://redirect.fixture.invalid/second-hop' } });
+    }
+    if (aiStatus !== 200) return new Response('Fixture gateway error', { status: aiStatus });
+    if (!stream) {
+        return Response.json({ choices: [{ message: { content: '{"folderName":"AI fixture"}' } }] });
+    }
+    return new Response('data: {"choices":[{"delta":{"content":"商店明天开门。"}}]}\n\ndata: [DONE]\n\n', {
+        headers: { 'Content-Type': 'text/event-stream' }
+    });
+}
+
 const worker = name => ({
     name, scriptPath, modules: true, modulesRoot: dirname(scriptPath),
     compatibilityDate: '2025-06-04', compatibilityFlags: ['nodejs_als'],
     d1Databases: { db: name + '-db' }, kvNamespaces: { kv: name + '-kv' },
-    bindings: { jwt_secret: jwtSecret, admin: 'admin@example.test', domain: ['example.test'] }
+    bindings: { jwt_secret: jwtSecret, admin: 'admin@example.test', domain: ['example.test'] },
+    outboundService: mockAiGateway
 });
 
 const options = {
@@ -35,13 +66,17 @@ async function installSnapshot(ref, db) {
     await service.init({ env: { db, jwt_secret: jwtSecret }, req: { param: () => jwtSecret }, text: value => value });
 }
 
-async function request(endpoint, path, method = 'GET', body, token) {
-    const headers = token ? { Authorization: token } : {};
+function requestResponse(endpoint, path, method = 'GET', body, token) {
+    const headers = { 'Accept-Language': 'zh-CN' };
+    if (token) headers.Authorization = token;
     if (body) headers['Content-Type'] = 'application/json';
-    const response = await endpoint.fetch('http://fixture.test/api' + path, {
+    return endpoint.fetch('http://fixture.test/api' + path, {
         method, headers, body: body && JSON.stringify(body)
     });
-    return response.json();
+}
+
+async function request(...args) {
+    return (await requestResponse(...args)).json();
 }
 
 try {
@@ -111,6 +146,53 @@ try {
     assert.equal((await freshRequest('/email/set-tags', 'PUT', { emailIds: [1], tagIds: [tagId], mode: 'add' }, token)).code, 200);
     assert.equal((await freshRequest('/email/list-by-tag?tagId=' + tagId, 'GET', null, token)).data.total, 1);
     console.log('PASS local D1 login, mixed-owner batch rejection and tag list readback');
+
+    await freshDb.prepare(`
+        INSERT INTO role_perm (role_id, perm_id)
+        SELECT 1, perm_id FROM perm WHERE perm_key IN ('setting:set', 'ai:use', 'ai:classify')
+    `).run();
+    const aiSettings = await freshRequest('/setting/set', 'PUT', {
+        aiApiUrl: aiUrl, aiApiKey: aiKey, aiModel
+    }, token);
+    assert.equal(aiSettings.code, 200, aiSettings.message);
+
+    async function translate() {
+        const response = await requestResponse(endpoint, '/ai/chat', 'POST', {
+            action: 'translate', content: 'The store opens tomorrow.', language: '中文'
+        }, token);
+        assert.equal(response.status, 200);
+        assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+        const events = [];
+        for await (const data of readEventData(response.body)) {
+            events.push(data === '[DONE]' ? data : JSON.parse(data));
+        }
+        return events;
+    }
+
+    function assertSingleAiRequest(stream) {
+        assert.deepEqual(aiRequests.splice(0), [{
+            url: aiUrl, method: 'POST', authorized: true, model: aiModel, stream
+        }]);
+    }
+
+    assert.deepEqual(await translate(), [{ content: '商店明天开门。' }, '[DONE]']);
+    assertSingleAiRequest(true);
+    const classification = await freshRequest('/ai/classify', 'POST', { emailId: 1 }, token);
+    assert.equal(classification.code, 200, classification.message);
+    assert.equal(classification.data.folder.name, 'AI fixture');
+    assertSingleAiRequest(false);
+
+    for (const status of [300, 301, 302, 303, 304, 307, 308, 401]) {
+        aiStatus = status;
+        assert.deepEqual(await translate(), [{ error: 'AI 服务未能完成请求' }]);
+        assertSingleAiRequest(true);
+    }
+    aiStatus = 404;
+    const [missing, ...remaining] = await translate();
+    assert.match(missing.error, /404/);
+    assert.deepEqual(remaining, []);
+    assertSingleAiRequest(true);
+    console.log('PASS external AI streams and JSON requests, 3xx refusal without a second hop, and 401/404 errors');
 } finally {
     await runtime.dispose();
 }

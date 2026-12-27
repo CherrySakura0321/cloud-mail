@@ -72,7 +72,7 @@ async function runAi(c, config, messages, options, signal) {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${config.apiKey}` },
 		body: JSON.stringify({ model: config.model, messages, ...options }),
-		redirect: 'error',
+		redirect: 'manual',
 		signal
 	});
 	if (!response.ok) {
