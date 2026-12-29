@@ -1,3 +1,4 @@
+import { t } from '../i18n/i18n';
 import { bodyLimit } from 'hono/body-limit';
 import { protocol, challenge } from './oauth';
 import { current, hash, audit, requireAccess } from './access';
@@ -89,9 +90,9 @@ protocol.all('/mcp', async (c) => {
 	let id, actor, action;
 	try {
 		const bearer = /^Bearer ((?:cm|ca)_[a-f0-9]{64})$/i.exec(c.req.header('Authorization') || '');
-		if (!bearer) return failure(c, null, 401, -32001, '请先连接');
+		if (!bearer) return failure(c, null, 401, -32001, t('agent.connect'));
 		await settingService.query(c);
-		const a = (actor = await current(c, await hash(bearer[1]), c.req.method === 'POST'));
+		const a = (actor = await current(c, await hash(bearer[1])));
 		const s = c.req.header('Mcp-Session-Id');
 		const version = c.req.header('MCP-Protocol-Version');
 		if (s && !(await session(c, a, s))) return c.body(null, 404);
@@ -106,20 +107,28 @@ protocol.all('/mcp', async (c) => {
 		}
 		if (!c.req.header('Content-Type')?.startsWith('application/json')) return c.body(null, 415);
 		const msg = await c.req.json().catch(() => null);
-		if (msg?.jsonrpc !== jsonrpc || typeof msg.method !== 'string') return failure(c, null, 400, -32600, '请求格式不正确');
+		if (msg?.jsonrpc !== jsonrpc || typeof msg.method !== 'string') return failure(c, null, 400, -32600, t('agent.format'));
 		const { method, params: p = {} } = msg;
 		id = msg.id;
 		const meta = p?._meta?.['io.modelcontextprotocol/protocolVersion'];
-		const latest = !!meta || version === modern;
+		const latest = meta !== undefined || version === modern;
+		if (meta !== undefined && meta !== modern) return failure(c, id, 400, -32020, t('agent.headers'));
 		if (latest) {
 			const name = method === 'tools/call' ? p.name : method === 'resources/read' ? p.uri : null;
 			if (meta !== version || c.req.header('Mcp-Method') !== method || (name && c.req.header('Mcp-Name') !== name))
-				return failure(c, id, 400, -32020, '请求头和内容不一致');
+				return failure(c, id, 400, -32020, t('agent.headers'));
 		}
-		if (version && ![modern, ...legacy].includes(version)) return failure(c, id, 400, -32000, '不支持这个协议版本');
+		if (version && ![modern, ...legacy].includes(version)) return failure(c, id, 400, -32000, t('agent.version'));
 		if (id === undefined && method.startsWith('notifications/')) return c.body(null, 202);
-		if (typeof id !== 'string' && !Number.isSafeInteger(id)) return failure(c, null, 400, -32600, '缺少请求编号');
+		if (typeof id !== 'string' && !Number.isSafeInteger(id)) return failure(c, null, 400, -32600, t('agent.id'));
 		const ok = (data) => c.json({ jsonrpc, id, result: latest ? { resultType: 'complete', ...data } : data });
+		// Background refresh, pings and automatic discovery do not count as mailbox use.
+		if (
+			['tools/call', 'resources/read', 'resources/subscribe', 'subscriptions/listen'].includes(method) &&
+			Date.now() - (a.used || 0) > 30000
+		) {
+			await run(c, 'UPDATE agent_link SET used=? WHERE id=? AND revoked=0', Date.now(), a.id);
+		}
 		const capabilities = { tools: {}, resources: { subscribe: !!c.env.ws } };
 		if (method === 'server/discover' && latest)
 			return ok({ supportedVersions: [modern], capabilities, _meta: { 'io.modelcontextprotocol/serverInfo': serverInfo }, instructions });
@@ -139,12 +148,14 @@ protocol.all('/mcp', async (c) => {
 		if (method === 'resources/list') return ok({ resources: [{ name: '新邮件', uri, mimeType: 'application/json' }] });
 		if (method === 'resources/templates/list') return ok({ resourceTemplates: [] });
 		if (method === 'subscriptions/listen' && latest) {
-			requireAccess(p.notifications?.resourceSubscriptions?.includes(uri));
+			requireAccess(Array.isArray(p.notifications?.resourceSubscriptions) && p.notifications.resourceSubscriptions.includes(uri));
 			return await subscribe(c, a, null, msg);
 		}
 		if (method === 'resources/read') {
 			requireAccess(p.uri === uri);
+			action = 'resources/read';
 			const { list } = await changes(c, a);
+			await audit(c, a.owner, a.id, action);
 			return ok({ contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(list) }] });
 		}
 		if (!latest && ['resources/subscribe', 'resources/unsubscribe'].includes(method)) {
@@ -154,7 +165,7 @@ protocol.all('/mcp', async (c) => {
 		}
 		const tools = catalog(c, a);
 		if (method === 'tools/list') return ok({ tools: Array.from(tools.values(), (t) => t.info) });
-		if (method !== 'tools/call') return failure(c, id, 200, -32601, '找不到这个方法');
+		if (method !== 'tools/call') return failure(c, id, 200, -32601, t('agent.missing'));
 		const tool = tools.get(p.name);
 		action = tool ? tool.info.name : 'denied';
 		requireAccess(tool);
@@ -165,7 +176,18 @@ protocol.all('/mcp', async (c) => {
 	} catch (err) {
 		if (action && actor) await audit(c, actor.owner, actor.id, action, 'failed').catch(() => {});
 		const status = err instanceof BizError ? ([401, 403].includes(err.code) ? err.code : 400) : 500;
-		return failure(c, id, status, -32000, err instanceof BizError ? err.message : '操作失败，请稍后重试');
+		if (action && status === 400 && err instanceof BizError && err.code !== 400) {
+			return c.json({
+				jsonrpc,
+				id,
+				result: {
+					...(c.req.header('MCP-Protocol-Version') === modern ? { resultType: 'complete' } : {}),
+					isError: true,
+					content: [{ type: 'text', text: err.message }],
+				},
+			});
+		}
+		return failure(c, id, status, -32000, err instanceof BizError ? err.message : t('agent.failed'));
 	}
 });
 export { protocol };

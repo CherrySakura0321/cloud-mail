@@ -594,6 +594,11 @@ const emailService = {
 		try {
 			for await (const delivery of deliveries) {
 				if (delivery.error) {
+					// Provider responses can contain addresses and identifiers. Do not relay them to an agent.
+					if (c.get?.('agentDelivery')) {
+						const status = delivery.error.statusCode ?? delivery.error.status;
+						throw Object.assign(new Error('Mail provider error'), { status });
+					}
 					error = delivery.error.message;
 					break;
 				}

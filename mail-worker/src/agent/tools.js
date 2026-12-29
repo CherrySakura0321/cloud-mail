@@ -1,3 +1,4 @@
+import { t } from '../i18n/i18n';
 import * as mail from './mail';
 import { draft } from './draft';
 import { requireAccess } from './access';
@@ -66,14 +67,14 @@ async function set(c, p) {
 		['tgChatId', 'tgBotToken'],
 	]) {
 		if (dest in p && p[dest] !== existing[dest] && existing[secret])
-			requireAccess(typeof p[secret] === 'string' && p[secret] !== '******', '更换地址时请同时填写新密钥，或清空旧密钥');
+			requireAccess(typeof p[secret] === 'string' && p[secret] !== '******', t('agent.newSecret'));
 	}
 	await settings.set(c, p);
 }
 async function purge(c, p) {
 	requireAccess(
 		['sendName', 'sendEmail', 'toEmail', 'subject'].some((k) => typeof p[k] === 'string' && p[k].trim()) || (p.startTime && p.endTime),
-		'请填写要永久删除的邮件条件',
+		t('agent.conditions'),
 		400,
 	);
 	await email.batchDelete(c, p);
@@ -172,6 +173,7 @@ export function catalog(c, a) {
 				{ data: object },
 				[],
 				async ({ data = {} }) => {
+					if (name === 'reset_password') requireAccess(Number(data.userId) !== a.owner);
 					if (name === 'delete_messages') data.emailIds = mailIds(data.emailIds);
 					const result = await service[method](c, data, a.owner);
 					return redact(result ?? { ok: true });
@@ -197,7 +199,7 @@ export function validate(info, p) {
 						? Number.isSafeInteger(v)
 						: typeof v === type && v !== null && !Array.isArray(v);
 			}),
-		'请检查填写的内容',
+		t('agent.invalid'),
 		400,
 	);
 }

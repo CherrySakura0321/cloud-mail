@@ -1,3 +1,4 @@
+import { t } from '../i18n/i18n';
 import { one, rows, run } from './schema';
 import { requireAccess, hash, selected, current } from './access';
 import utils from '../utils/email-utils';
@@ -78,9 +79,9 @@ export async function download(c, a, p, site = false) {
 	);
 	requireAccess(row);
 	const resp = await r2.toObjResp(c, row.key);
-	requireAccess(resp?.ok, '无法打开附件', 404);
+	requireAccess(resp?.ok, t('agent.attachment'), 404);
 	const content = await email.toAttachmentBase64({ content: await resp.arrayBuffer() });
-	requireAccess(content, '附件为空，请检查后再发送', 400);
+	requireAccess(content, t('agent.empty'), 400);
 	return { filename: row.filename, type: row.mime_type || 'application/octet-stream', content };
 }
 export async function changes(c, a, p = {}) {
@@ -156,7 +157,7 @@ export async function folders(c, a) {
 	return { tags, folders };
 }
 export function files(input = []) {
-	requireAccess(Array.isArray(input) && input.length <= 10, '每封邮件最多添加 10 个附件', 400);
+	requireAccess(Array.isArray(input) && input.length <= 10, t('agent.limit'), 400);
 	return input.map(({ filename, type, content, contentType }) => {
 		requireAccess(
 			typeof filename === 'string' &&
@@ -166,7 +167,7 @@ export function files(input = []) {
 				typeof content === 'string' &&
 				content.length &&
 				atob(content).length,
-			'请检查附件名称和内容',
+			t('agent.check'),
 			400,
 		);
 		const mime = type || contentType || 'application/octet-stream';
@@ -185,15 +186,24 @@ function canonical(x) {
 			.map((k) => [k, canonical(x[k])]),
 	);
 }
-const unknown = '发送结果未知，请先检查已发送邮件和投递记录';
+const unknown = () => t('agent.unknown');
+function replay(row, fingerprint) {
+	requireAccess(row?.fingerprint === fingerprint, t('agent.reused'), 409);
+	const result = row.outcome ? JSON.parse(row.outcome) : { error: unknown() };
+	if (result.error) throw new BizError(result.error, 409);
+	return result;
+}
 export async function send(c, a, p, mode) {
 	const { requestId, accountId = a.sender, ccEmail = [], bccEmail = [] } = p;
 	selected([accountId], a.ids);
-	requireAccess(typeof requestId === 'string' && /^[\w.:-]{1,128}$/.test(requestId), '请为这次发送填写请求编号', 400);
+	requireAccess(typeof requestId === 'string' && /^[\w.:-]{1,128}$/.test(requestId), t('agent.request'), 400);
+	const fingerprint = await hash(JSON.stringify(canonical({ mode, p, accountId })));
+	const previous = await one(c, 'SELECT fingerprint,outcome FROM agent_send WHERE link=? AND request=?', a.id, requestId);
+	if (previous) return replay(previous, fingerprint);
 	let { text = '', subject = '', receiveEmail = [] } = p;
 	const source = mode === 'send' ? null : await read(c, a, p);
 	if (mode === 'reply') {
-		requireAccess(source.accountId === accountId && source.type === 0, '请用收到原信的邮箱回复');
+		requireAccess(source.accountId === accountId && source.type === 0, t('agent.reply'));
 		receiveEmail = [source.sendEmail];
 		subject = subject || 'Re: ' + source.subject;
 	}
@@ -204,9 +214,11 @@ export async function send(c, a, p, mode) {
 	const attachments = files(p.attachments);
 	if (p.attIds?.length) {
 		requireAccess(mode === 'forward');
-		for (const attId of mailIds(p.attIds)) attachments.push(await download(c, a, { attId, emailId: p.emailId }));
+		const ids = mailIds(p.attIds);
+		requireAccess(ids.length + attachments.length <= 10, t('agent.limit'), 400);
+		for (const attId of ids) attachments.push(...files([await download(c, a, { attId, emailId: p.emailId })]));
 	}
-	const fingerprint = await hash(JSON.stringify(canonical({ mode, p })));
+
 	const claim = await one(
 		c,
 		'INSERT OR IGNORE INTO agent_send(link,request,fingerprint) VALUES(?,?,?) RETURNING request',
@@ -217,12 +229,12 @@ export async function send(c, a, p, mode) {
 	let outcome;
 	if (!claim) {
 		const old = await one(c, 'SELECT fingerprint,outcome FROM agent_send WHERE link=? AND request=?', a.id, requestId);
-		requireAccess(old?.fingerprint === fingerprint, '请求编号已用于另一封邮件', 409);
-		outcome = old.outcome ? JSON.parse(old.outcome) : { error: unknown };
+		return replay(old, fingerprint);
 	} else {
 		try {
 			const live = await current(c, a.digest);
 			requireAccess(live.canSend && live.ids.includes(accountId) && (!source || live.ids.includes(source.accountId)));
+			c.set('agentDelivery', true);
 			const result = await email.send(
 				c,
 				{
@@ -241,8 +253,11 @@ export async function send(c, a, p, mode) {
 			);
 			outcome = { emailIds: result.map((e) => e.emailId) };
 		} catch (err) {
+			const status = Number(err.status ?? err.statusCode);
+			const rejected = status >= 400 && status < 500 && status !== 408;
+			const message = rejected ? t('agent.rejected') : unknown();
 			outcome = {
-				error: err instanceof BizError && !/timeout|timed out|fetch failed|network|超时/i.test(err.message) ? err.message : unknown,
+				error: err instanceof BizError && !/timeout|timed out|fetch failed|network|超时/i.test(err.message) ? err.message : message,
 			};
 		}
 		await run(c, 'UPDATE agent_send SET outcome=? WHERE link=? AND request=?', JSON.stringify(outcome), a.id, requestId);

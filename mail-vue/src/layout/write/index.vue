@@ -671,7 +671,7 @@ async function sendEmail() {
 
     if (form.cloud) {
       http.post('/agent/draft',{action:'delete', id:form.draftId, revision:form.revision})
-        .then(()=>draftStore.refreshList++).catch(()=>ElMessage.warning('邮件已发送，草稿仍在草稿箱'))
+        .then(()=>draftStore.refreshList++).catch(()=>ElMessage.warning(t('agent.kept')))
     } else if (form.draftId) {
       form.subject = ''
       form.content = ''
@@ -846,7 +846,7 @@ async function close() {
     savingCloud=true
     try{
       const saved=await http.post('/agent/draft',{...form,content:safeGetContent()||form.content,action:'save',id:form.draftId})
-      if(saved.message)ElMessage.warning(saved.message)
+      if(saved.message)ElMessage.warning(t('agent.conflict'))
       draftStore.refreshList++
       show.value=false
       resetForm()

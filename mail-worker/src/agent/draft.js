@@ -1,3 +1,4 @@
+import { t } from '../i18n/i18n';
 import { accounts, selected, requireAccess, random } from './access';
 import { one, rows, run } from './schema';
 import { files, html } from './mail';
@@ -6,8 +7,9 @@ import email from '../service/email-service';
 import fileUtils from '../utils/file-utils';
 
 const condition = 'owner=? AND account IN (SELECT value FROM json_each(?))';
-async function unpack(c, a, row, full) {
+async function unpack(c, a, row, full, web) {
 	const { attachments, ...body } = JSON.parse(row.body);
+	if (!web) delete body.content;
 	const address = a.list.find((x) => x.id === row.account);
 	const data = {
 		...body,
@@ -22,7 +24,7 @@ async function unpack(c, a, row, full) {
 	for (const { key, ...item } of attachments) {
 		if (full) {
 			const obj = await r2.toObjResp(c, key);
-			requireAccess(obj?.ok, '无法打开草稿附件，请稍后重试', 404);
+			requireAccess(obj?.ok, t('agent.file'), 404);
 			item.content = await email.toAttachmentBase64({ content: await obj.arrayBuffer() });
 		}
 		data.attachments.push(item);
@@ -39,17 +41,17 @@ export async function draft(c, a, p, action, web = false) {
 			web ? -1 : 50,
 			p.offset || 0,
 		);
-		return Promise.all(list.map((row) => unpack(c, a, row, false)));
+		return Promise.all(list.map((row) => unpack(c, a, row, false, web)));
 	}
 	if (p.id) {
 		const row = await one(c, `SELECT * FROM agent_draft WHERE ${condition} AND id=?`, ...args, p.id);
 		requireAccess(row);
-		if (action === 'read') return unpack(c, a, row, true);
-		requireAccess(Number.isSafeInteger(p.revision), '请先读取最新草稿', 409);
+		if (action === 'read') return unpack(c, a, row, true, web);
+		requireAccess(Number.isSafeInteger(p.revision), t('agent.revision'), 409);
 		if (action === 'delete') {
 			requireAccess(
 				await one(c, `DELETE FROM agent_draft WHERE ${condition} AND id=? AND revision=? RETURNING id`, ...args, p.id, p.revision),
-				'草稿已更新，请重新打开',
+				t('agent.reopen'),
 				409,
 			);
 			return { deleted: true };
@@ -87,7 +89,7 @@ export async function draft(c, a, p, action, web = false) {
 	}
 	const id = crypto.randomUUID();
 	await run(c, 'INSERT INTO agent_draft VALUES(?,?,?,1,?,?)', id, a.owner, account, body, now);
-	return { id, revision: 1, ...(p.id ? { message: '草稿已更新，你的修改已另存为副本' } : {}) };
+	return { id, revision: 1, ...(p.id ? { message: t('agent.copy') } : {}) };
 }
 export async function webDraft(c, p) {
 	const owner = c.get('user').userId;

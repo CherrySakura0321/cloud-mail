@@ -1,3 +1,4 @@
+import { t, translateRequest } from '../i18n/i18n';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
@@ -10,6 +11,7 @@ const scope = 'mcp';
 const protectedPath = '/.well-known/oauth-protected-resource/mcp';
 const authPath = '/.well-known/oauth-authorization-server';
 const error = (c, code = 'invalid_request') => c.json({ error: code }, 400);
+protocol.use('*', (c, next) => translateRequest(c, next, 'zh'));
 protocol.onError((_, c) => error(c));
 protocol.use('*', cors({ exposeHeaders: ['WWW-Authenticate', 'Mcp-Session-Id', 'MCP-Protocol-Version'] }));
 protocol.use('*', async (c, next) => {
@@ -49,6 +51,7 @@ function validRedirect(value) {
 	if (typeof value !== 'string' || value.length > 2048 || /[\s#\\]/.test(value)) return false;
 	const u = new URL(value);
 	return (
+		!['code', 'error', 'state', 'iss'].some((k) => u.searchParams.has(k)) &&
 		!u.username &&
 		!u.password &&
 		(u.protocol === 'https:' || (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)))
@@ -73,7 +76,14 @@ async function client(c, id) {
 	if (registered) return metadata(registered, id);
 	if (id.startsWith('https://')) {
 		const url = new URL(id);
-		requireAccess(!url.username && !url.password && !url.hash && url.pathname !== '/' && c.env.mcp_metadata_origins?.includes(url.origin));
+		requireAccess(
+			!url.username &&
+				!url.password &&
+				!url.hash &&
+				url.pathname !== '/' &&
+				Array.isArray(c.env.mcp_metadata_origins) &&
+				c.env.mcp_metadata_origins.includes(url.origin),
+		);
 		const resp = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(4000) });
 		requireAccess(resp.ok && Number(resp.headers.get('content-length') || 0) <= 16384);
 		const reader = resp.body.getReader();
@@ -130,7 +140,14 @@ protocol.get('/oauth/authorize', async (c) => {
 		c,
 		'INSERT INTO agent_flow VALUES(?,?,?,NULL)',
 		await hash(id),
-		JSON.stringify({ ...p, iss: issuer(c), name: info.client_name }),
+		JSON.stringify({
+			client_id: p.client_id,
+			redirect_uri: p.redirect_uri,
+			state: p.state,
+			code_challenge: p.code_challenge,
+			iss: issuer(c),
+			name: info.client_name,
+		}),
 		Date.now() + 600000,
 	);
 	return c.redirect('/agent-consent?flow=' + id, 302);
@@ -139,7 +156,7 @@ protocol.get('/oauth/authorize', async (c) => {
 export async function consent(c, p) {
 	const id = await hash(p.flow);
 	const row = await one(c, `SELECT data FROM agent_flow WHERE id=? AND link IS NULL AND expires>?`, id, Date.now());
-	requireAccess(row, '连接请求已过期，请从客户端重新连接', 400);
+	requireAccess(row, t('agent.flow'), 400);
 	const data = JSON.parse(row.data);
 	requireAccess(data.iss === issuer(c));
 	const { client_id, name, redirect_uri, state } = data;
@@ -151,7 +168,7 @@ export async function consent(c, p) {
 		await createLink(c, p, { code, name, client_id, data });
 		url.searchParams.set('code', code);
 	} else url.searchParams.set('error', 'access_denied');
-	if (state) url.searchParams.set('state', state);
+	if (state !== undefined) url.searchParams.set('state', state);
 	url.searchParams.set('iss', issuer(c));
 	return { redirect: url.href };
 }
@@ -221,7 +238,10 @@ protocol.post('/oauth/revoke', async (c) => {
 	);
 	if (row && c.env.ws) {
 		const a = await one(c, 'SELECT owner FROM agent WHERE id=?', row.agent);
-		await c.env.ws.getByName(String(a.owner)).checkAgents?.();
+		await c.env.ws
+			.getByName(String(a.owner))
+			.checkAgents?.()
+			.catch(() => {});
 	}
 	return c.body(null, 200);
 });

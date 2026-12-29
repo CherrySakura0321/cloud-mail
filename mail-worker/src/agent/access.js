@@ -1,8 +1,9 @@
+import { t } from '../i18n/i18n';
 import BizError from '../error/biz-error';
 import permService from '../service/perm-service';
 import { day, one, rows, run, stmt } from './schema';
 
-export function requireAccess(ok, message = '没有这项权限', code = 403) {
+export function requireAccess(ok, message = t('agent.denied'), code = 403) {
 	if (!ok) throw new BizError(message, code);
 }
 export const random = () => crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '');
@@ -15,15 +16,11 @@ export async function hash(s) {
 		.replaceAll('=', '');
 }
 export function label(name) {
-	requireAccess(
-		typeof name === 'string' && name.trim() && name.length <= 80 && !/[\x00-\x1f<>]/.test(name),
-		'请填写名称，最多 80 个字符',
-		400,
-	);
+	requireAccess(typeof name === 'string' && name.trim() && name.length <= 80 && !/[\x00-\x1f<>]/.test(name), t('agent.name'), 400);
 	return name.trim();
 }
 export function selected(ids, allowed) {
-	requireAccess(Array.isArray(ids) && ids.length && ids.every((id) => Number.isSafeInteger(id) && allowed.includes(id)), '请选择可用邮箱');
+	requireAccess(Array.isArray(ids) && ids.length && ids.every((id) => Number.isSafeInteger(id) && allowed.includes(id)), t('agent.select'));
 	return [...new Set(ids)];
 }
 export const accounts = (c, userId) =>
@@ -44,9 +41,9 @@ export async function createAgent(c, p) {
 	if (site) {
 		requireAccess(
 			ids.length === 1 && !(await one(c, 'SELECT 1 FROM account WHERE account_id=? AND email=? COLLATE NOCASE', sender, email)),
-			'请为智能体选择独立地址',
+			t('agent.sender'),
 		);
-		requireAccess(!(await one(c, 'SELECT 1 FROM agent WHERE site=1 AND disabled=0 AND sender=?', sender)), '这个地址已有全站智能体');
+		requireAccess(!(await one(c, 'SELECT 1 FROM agent WHERE site=1 AND disabled=0 AND sender=?', sender)), t('agent.taken'));
 	}
 	const id = crypto.randomUUID();
 	await c.env.db.batch([
@@ -105,11 +102,11 @@ export async function createLink(c, p, oauth) {
 	return { id, token };
 }
 
-export async function current(c, digest, touch = false) {
+export async function current(c, digest) {
 	const now = Date.now();
 	const row = await one(
 		c,
-		`SELECT l.id,l.agent,l.accounts,l.readonly,l.kind,l.used,a.owner,a.sender,a.site,u.email
+		`SELECT l.id,l.agent,l.accounts,l.readonly,l.kind,l.used,a.owner,a.sender,a.site,u.email,(SELECT send_type FROM role WHERE role_id=u.type) sendType
  FROM agent_link l JOIN agent a ON a.id=l.agent JOIN user u ON u.user_id=a.owner
  WHERE digest=? AND issuer=? AND expires>? AND revoked=0 AND disabled=0 AND u.status=0 AND u.is_del=0
  AND (kind='token' OR coalesce(used,created)>?)`,
@@ -118,10 +115,10 @@ export async function current(c, digest, touch = false) {
 		now,
 		now - 30 * day,
 	);
-	requireAccess(row, '连接已过期，请重新连接', 401);
+	requireAccess(row, t('agent.expired'), 401);
 	if (row.site && row.email !== c.env.admin) {
 		await run(c, 'UPDATE agent SET disabled=1 WHERE id=?', row.agent);
-		requireAccess(false, '站长已更换，请重新连接', 401);
+		requireAccess(false, t('agent.owner'), 401);
 	}
 	const list = await rows(
 		c,
@@ -133,12 +130,15 @@ export async function current(c, digest, touch = false) {
 		row.accounts,
 	);
 	const ids = list.map((a) => a.id);
-	requireAccess(ids.length && (!row.site || ids.includes(row.sender)), '邮箱已移除');
+	requireAccess(ids.length && (!row.site || ids.includes(row.sender)), t('agent.removed'));
 	const user = { userId: row.owner, email: row.email };
 	c.set('user', user);
-	const canSend = !row.readonly && (await permService.has(c, user, 'email:send'));
-	if (touch && now - (row.used || 0) > 30000) await run(c, 'UPDATE agent_link SET used=? WHERE id=? AND revoked=0', now, row.id);
-	const canDelete = !row.readonly && (await permService.has(c, user, 'email:delete'));
+	const isOwner = user.email === c.env.admin;
+	const keys = row.readonly || isOwner ? [] : await permService.userPermKeys(c, user.userId);
+	const allowed = (key) => !row.readonly && (isOwner || keys.includes('*') || keys.includes(key));
+	const canSend = allowed('email:send') && (isOwner || row.sendType !== 'ban') && c.get('setting')?.send !== 1;
+
+	const canDelete = allowed('email:delete');
 	return { ...row, sender: ids.includes(row.sender) ? row.sender : ids[0], ids, list, canSend, canDelete, digest };
 }
 
@@ -179,7 +179,10 @@ export async function change(c, p) {
 		await run(c, 'DELETE FROM agent_scope WHERE agent=? AND account=?', a.id, p.account);
 	}
 	await audit(c, userId, p.action === 'disconnect' ? p.link : a.id, p.action);
-	await c.env.ws?.getByName(String(userId)).checkAgents?.();
+	await c.env.ws
+		?.getByName(String(userId))
+		.checkAgents?.()
+		.catch(() => {});
 }
 
 export async function history(c, p) {

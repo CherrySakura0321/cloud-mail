@@ -38,7 +38,7 @@ export async function migrateAgents(db) {
    BEGIN
     DELETE FROM agent_scope WHERE account=OLD.account_id;
     UPDATE agent SET disabled=1 WHERE site=1 AND sender=OLD.account_id;
-    DELETE FROM agent_draft WHERE account=OLD.account_id;
+    DELETE FROM agent_draft WHERE account=OLD.account_id ${i ? 'AND (NEW.user_id!=OLD.user_id OR NEW.email!=OLD.email)' : ''};
    END`,
 		),
 		...['DELETE', 'UPDATE OF email,status,is_del'].map(

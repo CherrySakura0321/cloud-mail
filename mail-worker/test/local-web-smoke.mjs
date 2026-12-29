@@ -124,9 +124,9 @@ try {
         if (url.startsWith('https://tracking.fixture.invalid/')) imageRequests.push(url);
         return url.startsWith(base + '/') ? route.continue() : route.abort();
     });
-    await context.addInitScript(value => {
+    await context.addInitScript(({value, lang}) => {
         localStorage.setItem('token', value);
-        localStorage.setItem('setting', JSON.stringify({ lang: 'en' }));
+        localStorage.setItem('setting', JSON.stringify({ lang }));
         Object.defineProperty(navigator, 'clipboard', {
             value: {
                 async write([item]) {
@@ -139,7 +139,7 @@ try {
                 async writeText(text) { window.fixtureClipboard = { text }; },
             },
         });
-    }, token);
+    }, {value:token, lang:process.argv[5]==='agent'?'zh':'en'});
     const page = await context.newPage();
     page.setDefaultTimeout(4500);
     const errors = [];

@@ -27,6 +27,7 @@ const options = {
 };
 const mf = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
 const clients = [];
+let browserSocket;
 try {
 	const base = (await mf.ready).origin,
 		url = new URL('/mcp', base);
@@ -134,7 +135,21 @@ try {
 			attachments: [],
 		});
 	}
+	browserSocket = new WebSocket(base.replace('http:', 'ws:') + '/realtime?token=' + encodeURIComponent(token));
+	await new Promise((resolve, reject) => {
+		browserSocket.onopen = resolve;
+		browserSocket.onerror = () => reject(Error('WebSocket handshake failed'));
+	});
+	const browserNotice = Promise.race([
+		new Promise((resolve) => {
+			browserSocket.onmessage = (e) => resolve(JSON.parse(e.data));
+		}),
+		new Promise((_, reject) => setTimeout(() => reject(Error('No browser notice')), 4000).unref()),
+	]);
 	await send();
+	assert.equal((await browserNotice).accountId, accountId);
+	browserSocket.close();
+	console.log('PASS browser realtime WebSocket alongside MCP subscriptions');
 	await new Promise((r) => setTimeout(r, 600));
 	assert.deepEqual(received, [1, 1]);
 	await first.close();
@@ -170,10 +185,66 @@ try {
 	const status = async (value) => (await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + value } })).status;
 	assert.equal(await status(tokens.access_token), 401);
 	assert.equal(await status(token), 401);
+	// 2026 transport uses a POST-scoped event stream instead of SDK 1.x GET.
+	const version = '2026-07-28';
+	const signal = AbortSignal.timeout(10000);
+	const listen = await fetch(url, {
+		method: 'POST',
+		signal,
+		headers: {
+			Authorization: 'Bearer ' + key.token,
+			'Content-Type': 'application/json',
+			Accept: 'application/json, text/event-stream',
+			'Mcp-Method': 'subscriptions/listen',
+			'MCP-Protocol-Version': version,
+		},
+		body: JSON.stringify({
+			jsonrpc: '2.0',
+			id: 777,
+			method: 'subscriptions/listen',
+			params: {
+				_meta: {
+					'io.modelcontextprotocol/protocolVersion': version,
+					'io.modelcontextprotocol/clientInfo': { name: 'smoke', version: '1' },
+					'io.modelcontextprotocol/clientCapabilities': {},
+				},
+				notifications: { resourceSubscriptions: [uri] },
+			},
+		}),
+	});
+	assert.equal(listen.status, 200);
+	const reader = listen.body.pipeThrough(new TextDecoderStream()).getReader();
+	let pending = '';
+	async function event() {
+		while (!pending.includes('\n\n')) {
+			const { done, value } = await reader.read();
+			assert.ok(!done);
+			pending += value;
+		}
+		const i = pending.indexOf('\n\n'),
+			frame = pending.slice(0, i);
+		pending = pending.slice(i + 2);
+		return JSON.parse(frame.split('data: ')[1]);
+	}
+	const ack = await event();
+	assert.equal(ack.method, 'notifications/subscriptions/acknowledged');
+	assert.equal(ack.params._meta['io.modelcontextprotocol/subscriptionId'], 777);
+	await send();
+	const notification = await event();
+	assert.equal(notification.params.uri, uri);
+	assert.ok(!JSON.stringify(notification).includes('Local'));
+	await web('agent/change', { agent, action: 'remove', account: accountId });
+	assert.equal((await event()).result.resultType, 'complete');
+	assert.equal(await status(key.token), 403);
+	await reader.cancel();
+	console.log(
+		'PASS modern subscription acknowledgement and closure on address withdrawal, remaining client still worked after OAuth revocation',
+	);
 	await web('agent/change', { agent, action: 'disconnect', link: key.id });
 	assert.equal(await status(key.token), 401);
 	console.log('PASS SDK automatic refresh, rotation, revocation and session separation');
 } finally {
+	browserSocket?.close();
 	for (const c of clients) await c.close().catch(() => {});
 	await mf.dispose();
 }

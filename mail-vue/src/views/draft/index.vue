@@ -20,7 +20,7 @@
       <span v-else class="send-email">({{ $t('noRecipient') }})</span>
     </template>
     <template #subject="props">
-      <el-tag v-if="props.email.cloud" size="small">云端</el-tag>
+      <el-tag v-if="props.email.cloud" size="small">{{ $t('agent.cloud') }}</el-tag>
       <span v-if="props.email.subject" v-html="props.email.subjectHtml"></span>
       <span v-else>({{ $t('noSubject') }})</span>
     </template>
