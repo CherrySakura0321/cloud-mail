@@ -1868,14 +1868,14 @@ function editSetting(settingForm, refreshStatus = true) {
 }
 
 
-.card-title {
+.settings-card > :deep(.card-title) {
   font-size: 15px;
   font-weight: bold;
   padding: 15px 20px 12px;
   border-bottom: 1px solid var(--el-border-color);
 }
 
-.card-content {
+.settings-card > :deep(.card-content) {
   padding: 20px;
   display: flex;
   flex-direction: column;

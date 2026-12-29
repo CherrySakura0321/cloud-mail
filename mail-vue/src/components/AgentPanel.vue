@@ -31,63 +31,67 @@
       <p v-else>{{ error }}</p>
     </template>
     <template v-else>
-      <div class="actions">
+      <div class="actions" :class="{ 'card-title': site }">
         <strong class="heading">{{ tr('agent.title') }}</strong>
-        <el-button type="primary" @click="start">{{ tr('agent.create') }}</el-button>
-        <el-button text @click="history(false)">{{ site ? tr('agent.siteHistory') : tr('agent.history') }}</el-button>
+        <div class="panel-buttons">
+          <el-button type="primary" @click="start">{{ tr('agent.create') }}</el-button>
+          <el-button text @click="history(false)">{{ site ? tr('agent.siteHistory') : tr('agent.history') }}</el-button>
+        </div>
       </div>
-      <div class="actions">
-        <code>{{ data.endpoint }}</code
-        ><el-button link type="primary" @click="copy(data.endpoint)">{{ tr('agent.copyUrl') }}</el-button>
-      </div>
-      <el-collapse v-model="expanded" accordion>
-        <el-collapse-item v-for="a in agents" :key="a.id" :name="a.id">
-          <template #title>
-            <div class="summary">
-              <strong>{{ a.name }}　{{ tr('agent.count', { n: a.links.length }) }}</strong>
-              <small>{{ address(a.accounts.includes(a.sender) ? a.sender : a.accounts[0]) }} · {{ lastUse(a) }}</small>
-              <span v-if="a.links.some(expiring)" class="expire">{{ tr('agent.warning') }}</span>
-            </div>
-          </template>
-          <div v-for="id in a.accounts" :key="id" class="actions">
-            <span>{{ address(id) }}</span>
-            <el-button v-if="!site" link @click="change(a, 'remove', { account: id })">{{
-              tr('agent.remove')
-            }}</el-button>
-          </div>
-          <div v-for="link in a.links" :key="link.id" class="connection">
-            <div class="actions">
-              <strong>{{ link.label }}</strong>
-              <el-tag>{{ link.kind === 'oauth' ? 'OAuth' : 'Token' }}</el-tag>
-              <el-button link type="danger" @click="change(a, 'disconnect', { link: link.id })">{{
-                tr('agent.disconnect')
+      <div :class="{ 'card-content': site }">
+        <div class="actions">
+          <code>{{ data.endpoint }}</code>
+          <el-button link type="primary" @click="copy(data.endpoint)">{{ tr('agent.copyUrl') }}</el-button>
+        </div>
+        <el-collapse v-if="agents.length" v-model="expanded" accordion>
+          <el-collapse-item v-for="a in agents" :key="a.id" :name="a.id">
+            <template #title>
+              <div class="summary">
+                <strong>{{ a.name }}　{{ tr('agent.count', { n: a.links.length }) }}</strong>
+                <small>{{ address(a.accounts.includes(a.sender) ? a.sender : a.accounts[0]) }} · {{ lastUse(a) }}</small>
+                <span v-if="a.links.some(expiring)" class="expire">{{ tr('agent.warning') }}</span>
+              </div>
+            </template>
+            <div v-for="id in a.accounts" :key="id" class="actions">
+              <span>{{ address(id) }}</span>
+              <el-button v-if="!site" link @click="change(a, 'remove', { account: id })">{{
+                tr('agent.remove')
               }}</el-button>
             </div>
-            <div>
-              {{ site ? tr('agent.site') : link.readonly ? tr('agent.read') : tr('agent.write') }} ·
-              {{ date(link.used) }}
+            <div v-for="link in a.links" :key="link.id" class="connection">
+              <div class="actions">
+                <strong>{{ link.label }}</strong>
+                <el-tag>{{ link.kind === 'oauth' ? 'OAuth' : 'Token' }}</el-tag>
+                <el-button link type="danger" @click="change(a, 'disconnect', { link: link.id })">{{
+                  tr('agent.disconnect')
+                }}</el-button>
+              </div>
+              <div>
+                {{ site ? tr('agent.site') : link.readonly ? tr('agent.read') : tr('agent.write') }} ·
+                {{ date(link.used) }}
+              </div>
+              <div v-if="!site">
+                {{
+                  link.accounts
+                    .filter((id) => a.accounts.includes(id))
+                    .map(address)
+                    .join('、') || tr('agent.empty')
+                }}
+              </div>
+              <div v-if="link.kind === 'token'" :class="{ expire: expiring(link) }">
+                {{ link.expires <= Date.now() ? tr('agent.expired') : tr('agent.expires', { date: date(link.expires) }) }}
+              </div>
             </div>
-            <div v-if="!site">
-              {{
-                link.accounts
-                  .filter((id) => a.accounts.includes(id))
-                  .map(address)
-                  .join('、') || tr('agent.empty')
-              }}
+            <div class="actions">
+              <el-button type="primary" @click="connect(a)" :disabled="!a.accounts.length">{{
+                tr('agent.add')
+              }}</el-button>
+              <el-button text @click="history(a.id)">{{ tr('agent.history') }}</el-button>
+              <el-button text type="danger" @click="change(a, 'disable')">{{ tr('agent.disable') }}</el-button>
             </div>
-            <div v-if="link.kind === 'token'" :class="{ expire: expiring(link) }">
-              {{ link.expires <= Date.now() ? tr('agent.expired') : tr('agent.expires', { date: date(link.expires) }) }}
-            </div>
-          </div>
-          <div class="actions">
-            <el-button type="primary" @click="connect(a)" :disabled="!a.accounts.length">{{
-              tr('agent.add')
-            }}</el-button>
-            <el-button text @click="history(a.id)">{{ tr('agent.history') }}</el-button>
-            <el-button text type="danger" @click="change(a, 'disable')">{{ tr('agent.disable') }}</el-button>
-          </div>
-        </el-collapse-item>
-      </el-collapse>
+          </el-collapse-item>
+        </el-collapse>
+      </div>
     </template>
     <el-dialog v-model="creating" :title="tr('agent.create')" width="min(440px,94vw)" append-to-body>
       <div class="agent-form">
@@ -353,12 +357,22 @@ async function load(offset) {
   font-size: 18px;
   margin-right: auto;
 }
-.actions {
+.card-title .heading {
+  font-size: inherit;
+}
+.actions,
+.panel-buttons {
   display: flex;
   gap: 10px;
   align-items: center;
   flex-wrap: wrap;
+}
+.actions {
   margin: 10px 0;
+}
+.actions.card-title,
+.card-content > .actions {
+  margin: 0;
 }
 .actions :is(.el-select, .el-input) {
   flex: 1;
