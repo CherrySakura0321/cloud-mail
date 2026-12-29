@@ -2,7 +2,7 @@ import { t, translateRequest } from '../i18n/i18n';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { bodyLimit } from 'hono/body-limit';
-import { createLink, hash, issuer, label, random, requireAccess } from './access';
+import { audit, createLink, hash, issuer, label, random, recheckStreams, requireAccess } from './access';
 import { day, one, run } from './schema';
 import settingService from '../service/setting-service';
 
@@ -11,7 +11,7 @@ const scope = 'mcp';
 const protectedPath = '/.well-known/oauth-protected-resource/mcp';
 const authPath = '/.well-known/oauth-authorization-server';
 const error = (c, code = 'invalid_request') => c.json({ error: code }, 400);
-protocol.use('*', (c, next) => translateRequest(c, next, 'zh'));
+protocol.use('*', (c, next) => translateRequest(c, next));
 protocol.onError((_, c) => error(c));
 protocol.use('*', cors({ exposeHeaders: ['WWW-Authenticate', 'Mcp-Session-Id', 'MCP-Protocol-Version'] }));
 protocol.use('*', async (c, next) => {
@@ -210,7 +210,10 @@ protocol.post('/oauth/token', async (c) => {
 		c,
 		`UPDATE agent_link SET digest=?,refresh=?,expires=? WHERE ${where}
  AND client=? AND issuer=? AND kind='oauth' AND revoked=0 AND coalesce(used,created)>?
- AND agent IN (SELECT a.id FROM agent a JOIN user u ON a.owner=u.user_id WHERE a.disabled=0 AND u.status=0 AND u.is_del=0 AND (a.site=0 OR u.email=?))
+ AND agent IN (SELECT a.id FROM agent a JOIN user u ON a.owner=u.user_id WHERE a.disabled=0 AND u.status=0 AND u.is_del=0 AND (a.site=0 OR u.email=?)
+ AND EXISTS (SELECT 1 FROM agent_scope g JOIN account m ON m.account_id=g.account
+ WHERE g.agent=a.id AND m.user_id=a.owner AND m.is_del=0 AND m.status=0
+ AND g.account IN (SELECT value FROM json_each(agent_link.accounts))))
  RETURNING id`,
 		await hash(access_token),
 		await hash(refresh_token),
@@ -230,18 +233,18 @@ protocol.post('/oauth/revoke', async (c) => {
 	const digest = await hash(p.token);
 	const row = await one(
 		c,
-		`UPDATE agent_link SET revoked=1 WHERE kind='oauth' AND issuer=? AND client=? AND (digest=? OR refresh=?) RETURNING agent`,
+		`UPDATE agent_link SET revoked=1 WHERE kind='oauth' AND issuer=? AND client=? AND (digest=? OR refresh=?) RETURNING id,agent`,
 		issuer(c),
 		p.client_id || '',
 		digest,
 		digest,
 	);
-	if (row && c.env.ws) {
+	if (row) {
 		const a = await one(c, 'SELECT owner FROM agent WHERE id=?', row.agent);
-		await c.env.ws
-			.getByName(String(a.owner))
-			.checkAgents?.()
-			.catch(() => {});
+		if (a) {
+			await audit(c, a.owner, row.id, 'disconnect');
+			await recheckStreams(c, a.owner);
+		}
 	}
 	return c.body(null, 200);
 });

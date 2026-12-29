@@ -47,16 +47,17 @@ export async function search(c, a, p, site = false) {
 export async function read(c, a, p, site = false) {
 	const row = await one(
 		c,
-		`SELECT ${brief},text,content,recipient,cc FROM email WHERE email_id=? AND ${site ? '1' : scope}`,
+		`SELECT ${brief},user_id owner,text,content,recipient,cc FROM email WHERE email_id=? AND ${site ? '1' : scope}`,
 		positiveId(p.emailId),
 		...(site ? [] : bindings(a)),
 	);
 	requireAccess(row);
 	const attachments = await rows(
 		c,
-		'SELECT att_id attId,filename,mime_type mimeType,size FROM attachments WHERE email_id=? AND account_id=?',
+		'SELECT att_id attId,filename,mime_type mimeType,size FROM attachments WHERE email_id=? AND account_id=? AND user_id=?',
 		row.emailId,
 		row.accountId,
+		row.owner,
 	);
 	const tags = await rows(
 		c,
@@ -66,13 +67,14 @@ export async function read(c, a, p, site = false) {
 	);
 	row.text ||= utils.htmlToListText(row.content);
 	delete row.content;
+	delete row.owner;
 	return { ...row, attachments, tags };
 }
 export async function download(c, a, p, site = false) {
 	const row = await one(
 		c,
 		`SELECT att_id,filename,mime_type,key FROM attachments WHERE att_id=? AND email_id=? AND
- email_id IN (SELECT email_id FROM email WHERE ${site ? '1' : scope} AND account_id=attachments.account_id)`,
+ email_id IN (SELECT email_id FROM email WHERE ${site ? '1' : scope} AND account_id=attachments.account_id AND user_id=attachments.user_id)`,
 		positiveId(p.attId),
 		positiveId(p.emailId),
 		...(site ? [] : bindings(a)),
@@ -84,13 +86,20 @@ export async function download(c, a, p, site = false) {
 	requireAccess(content, t('agent.empty'), 400);
 	return { filename: row.filename, type: row.mime_type || 'application/octet-stream', content };
 }
+// Acknowledgements must outlive the 15-minute access token but never work on another link.
+async function pageProof(c, link, last) {
+	const encode = (s) => new TextEncoder().encode(s);
+	const key = await crypto.subtle.importKey('raw', encode(c.env.jwt_secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+	const signature = await crypto.subtle.sign('HMAC', key, encode(`mail-changes:${link}:${last}`));
+	return btoa(String.fromCharCode(...new Uint8Array(signature)));
+}
 export async function changes(c, a, p = {}) {
 	// The previous page is acknowledged only after the client received it.
 	// A lost response can be repeated. An empty page completes the catch-up.
 	let { cursor } = await one(c, 'SELECT cursor FROM agent_link WHERE id=?', a.id);
 	if (p.ack) {
 		const [last, proof] = p.ack.split('.');
-		requireAccess(proof === (await hash(a.digest + ':' + last)) && Number.isSafeInteger(+last));
+		requireAccess(Number.isSafeInteger(+last) && proof === (await pageProof(c, a.id, last)));
 		cursor = Math.max(cursor, +last);
 		await run(c, 'UPDATE agent_link SET cursor=max(cursor,?) WHERE id=? AND revoked=0', cursor, a.id);
 	}
@@ -101,7 +110,7 @@ export async function changes(c, a, p = {}) {
 		cursor,
 	);
 	const last = list.at(-1)?.emailId;
-	return { list, ack: last ? last + '.' + (await hash(a.digest + ':' + last)) : null };
+	return { list, ack: last ? last + '.' + (await pageProof(c, a.id, last)) : null };
 }
 export async function organize(c, a, p) {
 	const ids = mailIds(p.emailIds);
@@ -126,11 +135,15 @@ export async function organize(c, a, p) {
 			await email.read(c, { ...data, unread: +(p.action === 'read') }, a.owner);
 			break;
 		case 'move':
+			if (p.folderId) requireAccess((await folders(c, a)).folders.some((f) => f.folderId === p.folderId));
 			await email.moveToFolder(c, { ...data, folderId: p.folderId }, a.owner);
 			break;
-		case 'tags':
-			await email.setEmailTags(c, { ...data, tagIds: p.tagIds }, a.owner);
+		case 'tags': {
+			const tagIds = mailIds(p.tagIds, { allowEmpty: true });
+			if (tagIds.length) selected(tagIds, (await folders(c, a)).tags.map((tag) => tag.tagId));
+			await email.setEmailTags(c, { ...data, tagIds }, a.owner);
 			break;
+		}
 		case 'star':
 		case 'unstar':
 			for (const emailId of ids) await star[p.action === 'star' ? 'add' : 'cancel'](c, { emailId }, a.owner);
@@ -158,21 +171,26 @@ export async function folders(c, a) {
 }
 export function files(input = []) {
 	requireAccess(Array.isArray(input) && input.length <= 10, t('agent.limit'), 400);
-	return input.map(({ filename, type, content, contentType }) => {
+	return input.map((item) => {
+		const { filename, type, content, contentType } = item ?? {};
+		let size;
+		try {
+			size = typeof content === 'string' && atob(content).length;
+		} catch {
+			throw new BizError(t('agent.check'), 400);
+		}
 		requireAccess(
 			typeof filename === 'string' &&
 				filename.length &&
 				filename.length < 256 &&
 				!/[\r\n/\\]/.test(filename) &&
-				typeof content === 'string' &&
-				content.length &&
-				atob(content).length,
+				size,
 			t('agent.check'),
 			400,
 		);
 		const mime = type || contentType || 'application/octet-stream';
 		requireAccess(typeof mime === 'string' && !/[\r\n]/.test(mime));
-		return { filename, type: mime, contentType: mime, content, size: atob(content).length };
+		return { filename, type: mime, contentType: mime, content, size };
 	});
 }
 export const html = (text) =>
@@ -209,7 +227,7 @@ export async function send(c, a, p, mode) {
 	}
 	if (mode === 'forward') {
 		subject = subject || 'Fwd: ' + source.subject;
-		text += '\n\n---------- 转发邮件 ----------\n' + source.sendEmail + '\n' + source.subject + '\n' + (source.text || '');
+		text += '\n\n---------- ' + t('agent.forwardHeader') + ' ----------\n' + source.sendEmail + '\n' + source.subject + '\n' + (source.text || '');
 	}
 	const attachments = files(p.attachments);
 	if (p.attIds?.length) {
@@ -234,7 +252,7 @@ export async function send(c, a, p, mode) {
 		try {
 			const live = await current(c, a.digest);
 			requireAccess(live.canSend && live.ids.includes(accountId) && (!source || live.ids.includes(source.accountId)));
-			c.set('agentDelivery', true);
+			c.set('agentDelivery', live.ids);
 			const result = await email.send(
 				c,
 				{

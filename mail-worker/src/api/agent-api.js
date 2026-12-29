@@ -1,8 +1,8 @@
-import { webDraft } from './draft';
+import { webDraft } from '../agent/draft';
 import app from '../hono/hono';
 import result from '../model/result';
-import { panel, change, createAgent, createLink, history, requireAccess, issuer } from './access';
-import { consent } from './oauth';
+import { panel, change, createAgent, createLink, history, requireAccess, issuer } from '../agent/access';
+import { consent } from '../agent/oauth';
 
 app.use('/agent/*', async (c, next) => {
 	requireAccess(!c.req.header('Origin') || c.req.header('Origin') === issuer(c));

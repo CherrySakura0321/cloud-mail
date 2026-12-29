@@ -714,6 +714,7 @@ const emailService = {
 			.innerJoin(account, and(eq(account.accountId, email.accountId), eq(account.userId, email.userId)))
 			.where(and(
 				eq(sql`${email.sendEmail} COLLATE NOCASE`, address),
+				c.get?.('agentDelivery') ? inArray(email.accountId, idValues(c.get('agentDelivery'))) : undefined,
 				eq(email.userId, userId),
 				eq(account.isDel, isDel.NORMAL),
 				eq(email.type, emailConst.type.RECEIVE),

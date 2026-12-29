@@ -2,7 +2,7 @@ import app from './hono';
 import '../api/init-api';
 import '../security/security'
 
-import '../agent/web';
+import '../api/agent-api';
 import '../api/email-api';
 import '../api/folder-api';
 import '../api/user-api';

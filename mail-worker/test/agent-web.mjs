@@ -106,6 +106,8 @@ export async function agentWeb({ page, base, env, sqlite }) {
 	await page.locator('.write-box .title > div').last().click();
 	await text('草稿已更新，你的修改已另存为副本').waitFor();
 	await text('From agent').first().waitFor();
+	const copy = sqlite.prepare("SELECT body FROM agent_draft WHERE id<>?").get(draft.id);
+	assert.match(JSON.parse(copy.body).text, /From web/);
 	await text('Shared draft').click();
 	await body.getByText('From web').waitFor();
 	await text('example.txt').waitFor();

@@ -47,14 +47,15 @@ async function setup(t) {
 		const { data, code, message } = await web('link', { ...p, agent, label: 'app', readonly }, who);
 		assert.equal(code, 200, message);
 		const { id, token } = data;
-		const rpc = async (method, name, args) => {
+		const rpc = async (method, name, args, bearer = token, lang = 'zh') => {
 			const version = '2026-07-28';
 			const response = await protocol.request(
 				'http://localhost/mcp',
 				{
 					method: 'POST',
 					headers: {
-						Authorization: 'Bearer ' + token,
+						Authorization: 'Bearer ' + bearer,
+						'Accept-Language': lang,
 						'Mcp-Method': method,
 						'MCP-Protocol-Version': version,
 						...(name ? { 'Mcp-Name': name } : {}),
@@ -345,4 +346,89 @@ test('Resend errors stay private and unsupported or invalid attachments are not 
 	);
 	assert.equal(mocked.mock.callCount(), 1);
 	assert.ok(!JSON.stringify((await web('log?site=true', undefined, admin)).data).includes('other@external.test'));
+});
+test('editing a secondary mailbox draft never publishes it to the default mailbox', async (t) => {
+	const { grant } = await setup(t);
+	const both = await grant({ accounts: [1, 2] });
+	const first = await grant({ agent: both.agent });
+	const original = await both.ok('draft_save', { accountId: 2, text: 'private' });
+	await both.ok('draft_save', { ...original, text: 'updated' });
+	await both.ok('draft_save', { ...original, text: 'copy' });
+	assert.deepEqual(await first.ok('draft_list'), []);
+	assert.deepEqual((await both.ok('draft_list')).map(d => d.accountId), [2, 2]);
+});
+test('mail attachment ownership must agree with the parent message', async (t) => {
+	const { grant, db, receive } = await setup(t);
+	const a = await grant();
+	receive();
+	db.exec('UPDATE attachments SET user_id=2 WHERE att_id=1');
+	assert.deepEqual((await a.ok('mail_read', { emailId: 1 })).attachments, []);
+	assert.equal((await a.call('mail_attachment', { emailId: 1, attId: 1 })).status, 403);
+});
+test('recipient names in sent mail stay within the selected addresses', async (t) => {
+	const { grant, db, receive } = await setup(t);
+	const a = await grant();
+	receive();
+	db.exec("UPDATE email SET name='other address contact' WHERE email_id=2");
+	const { emailIds } = await a.ok('mail_send', { requestId: 'private', receiveEmail: ['other@test.test'], text: 'Hello' });
+	assert.doesNotMatch((await a.ok('mail_read', { emailId: emailIds[0] })).recipient, /other address contact/);
+});
+test('OAuth page acknowledgements survive access token rotation but stay bound to the link', async (t) => {
+	const { grant, db, receive, env, web } = await setup(t);
+	const a = await grant(), b = await grant();
+	receive();
+	const { ack } = await a.ok('mail_changes');
+	assert.equal((await b.call('mail_changes', { ack })).status, 403);
+	db.prepare("UPDATE agent_link SET kind='oauth',client='client',refresh=? WHERE id=?").run(await hash('refresh'), a.id);
+	const refresh = token => protocol.request('http://localhost/oauth/token', {
+		method: 'POST', body: new URLSearchParams({ resource: 'http://localhost/mcp', grant_type: 'refresh_token', client_id: 'client', refresh_token: token }),
+	}, env);
+	const { access_token, refresh_token } = await (await refresh('refresh')).json();
+	assert.equal((await a.call('mail_changes')).status, 401);
+	assert.deepEqual((await a.rpc('tools/call', 'mail_changes', { ack }, access_token)).data, { list: [], ack: null });
+	await web('change', { action: 'remove', account: 1, agent: a.agent });
+	assert.equal((await refresh(refresh_token)).status, 400);
+});
+test('draft uploads cannot recreate an old grant after ownership changes', async (t) => {
+	const { grant, db, env } = await setup(t);
+	const a = await grant();
+	env.r2.put = async () => db.exec('UPDATE account SET user_id=2 WHERE account_id=1; UPDATE account SET user_id=1 WHERE account_id=1');
+	const r = await a.call('draft_save', { text: 'old', attachments: [{ filename: 'a', content: 'YWJj' }] });
+	assert.equal(r.status, 403);
+	assert.deepEqual(await (await grant()).ok('draft_list'), []);
+});
+test('MCP descriptions follow the request language and revocations are audited without credentials', async (t) => {
+	const { grant, db, env, web } = await setup(t);
+	const a = await grant();
+	const names = async lang => (await a.rpc('tools/list', undefined, undefined, a.token, lang)).data.tools[0].description;
+	assert.match(await names('en'), /List available addresses/);
+	assert.match(await names('zh'), /列出可用邮箱/);
+	db.prepare("UPDATE agent_link SET kind='oauth',client='client' WHERE id=?").run(a.id);
+	const response = await protocol.request('http://localhost/oauth/revoke', {
+		method: 'POST', body: new URLSearchParams({ client_id: 'client', token: a.token }),
+	}, env);
+	assert.equal(response.status, 200);
+	const logs = (await web('log?action=disconnect')).data;
+	assert.equal(logs[0].link, a.id);
+	assert.ok(!JSON.stringify(logs).includes(a.token));
+});
+test('a private tag or folder cannot be exposed by filing a visible message into it', async (t) => {
+	const { grant, db, receive } = await setup(t);
+	const a = await grant();
+	receive();
+	db.exec("INSERT INTO folder(folder_id,user_id,name) VALUES(2,1,'private'); UPDATE email SET folder_id=2 WHERE email_id=2");
+	for (const args of [{ action: 'tags', tagIds: [2] }, { action: 'move', folderId: 2 }]) {
+		assert.equal((await a.call('mail_organize', { emailIds: [1], ...args })).status, 403);
+	}
+	await a.ok('mail_organize', { emailIds: [1], action: 'tags', tagIds: [] });
+	assert.deepEqual(await a.ok('mail_folders'), { folders: [], tags: [] });
+});
+test('bad attachment content returns a validation error before delivery', async (t) => {
+	const { grant, delivered } = await setup(t);
+	const a = await grant();
+	for (const file of [null, { filename: 'bad', content: '%%%' }]) {
+		const r = await a.call('mail_send', { requestId: 'invalid-file', receiveEmail: ['to@external.test'], attachments: [file] });
+		assert.equal(r.status, 400);
+	}
+	assert.equal(delivered.length, 0);
 });

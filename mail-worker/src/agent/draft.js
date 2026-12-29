@@ -43,9 +43,11 @@ export async function draft(c, a, p, action, web = false) {
 		);
 		return Promise.all(list.map((row) => unpack(c, a, row, false, web)));
 	}
+	let original;
 	if (p.id) {
 		const row = await one(c, `SELECT * FROM agent_draft WHERE ${condition} AND id=?`, ...args, p.id);
 		requireAccess(row);
+		original = row.account;
 		if (action === 'read') return unpack(c, a, row, true, web);
 		requireAccess(Number.isSafeInteger(p.revision), t('agent.revision'), 409);
 		if (action === 'delete') {
@@ -58,7 +60,7 @@ export async function draft(c, a, p, action, web = false) {
 		}
 	}
 	requireAccess(action === 'save' && !a.readonly);
-	const account = p.accountId ?? a.sender;
+	const account = p.accountId ?? original ?? a.sender;
 	selected([account], a.ids);
 	const { subject = '', text = '', receiveEmail = [], ccEmail = [], bccEmail = [] } = p;
 	requireAccess(
@@ -73,22 +75,35 @@ export async function draft(c, a, p, action, web = false) {
 		attachments.push({ ...file, key });
 	}
 	const body = JSON.stringify({ subject, text, content, receiveEmail, ccEmail, bccEmail, attachments });
+	// Uploads may take long enough for access to change. Check again in the write itself.
+	const guard = `EXISTS (SELECT 1 FROM account m JOIN user u ON u.user_id=m.user_id
+		WHERE m.account_id=? AND m.user_id=? AND m.is_del=0 AND m.status=0 AND u.is_del=0 AND u.status=0
+		${web ? '' : `AND EXISTS (SELECT 1 FROM agent_link l JOIN agent a ON a.id=l.agent
+			WHERE l.id=? AND l.revoked=0 AND a.disabled=0 AND l.expires>?
+			AND (a.site=1 OR EXISTS (SELECT 1 FROM agent_scope WHERE agent=a.id AND account=m.account_id)))`})`;
 	const now = Date.now();
+	const checks = [account, a.owner, ...(web ? [] : [a.id, now])];
 	if (p.id) {
 		const saved = await one(
 			c,
-			`UPDATE agent_draft SET revision=revision+1,account=?,body=?,updated=? WHERE ${condition} AND id=? AND revision=? RETURNING id,revision`,
+			`UPDATE agent_draft SET revision=revision+1,account=?,body=?,updated=? WHERE ${condition} AND id=? AND revision=? AND ${guard} RETURNING id,revision`,
 			account,
 			body,
 			now,
 			...args,
 			p.id,
 			p.revision,
+			...checks,
 		);
 		if (saved) return saved;
 	}
 	const id = crypto.randomUUID();
-	await run(c, 'INSERT INTO agent_draft VALUES(?,?,?,1,?,?)', id, a.owner, account, body, now);
+	const inserted = await one(c, `INSERT INTO agent_draft SELECT ?,?,?,1,?,? WHERE ${guard} RETURNING id`,
+		id, a.owner, account, body, now, ...checks);
+	if (!inserted) {
+		for (const { key } of attachments) await run(c, 'INSERT OR IGNORE INTO agent_unused VALUES(?)', key);
+		requireAccess(false, t('agent.removed'));
+	}
 	return { id, revision: 1, ...(p.id ? { message: t('agent.copy') } : {}) };
 }
 export async function webDraft(c, p) {

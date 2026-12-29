@@ -179,6 +179,9 @@ export async function change(c, p) {
 		await run(c, 'DELETE FROM agent_scope WHERE agent=? AND account=?', a.id, p.account);
 	}
 	await audit(c, userId, p.action === 'disconnect' ? p.link : a.id, p.action);
+	await recheckStreams(c, userId);
+}
+export async function recheckStreams(c, userId) {
 	await c.env.ws
 		?.getByName(String(userId))
 		.checkAgents?.()

@@ -832,7 +832,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleKeyDown);
 });
 
-let savingCloud=false
+let savingCloud = false
 async function close() {
   if (!show.value) return
   closeOpenSuggest();
@@ -841,16 +841,19 @@ async function close() {
     form.content = safeGetContent();
   }
 
-  if(form.cloud) {
-    if(savingCloud)return
-    savingCloud=true
-    try{
-      const saved=await http.post('/agent/draft',{...form,content:safeGetContent()||form.content,action:'save',id:form.draftId})
-      if(saved.message)ElMessage.warning(t('agent.conflict'))
+  if (form.cloud) {
+    if (savingCloud) return
+    savingCloud = true
+    try {
+      setDraftContent(editor.value?.getContent?.() ?? form.content)
+      const saved = await http.post('/agent/draft', { ...form, action: 'save', id: form.draftId })
+      if (saved.message) ElMessage.warning(t('agent.conflict'))
       draftStore.refreshList++
-      show.value=false
+      show.value = false
       resetForm()
-    } finally {savingCloud=false}
+    } finally {
+      savingCloud = false
+    }
     return
   }
   if (form.draftId) {
