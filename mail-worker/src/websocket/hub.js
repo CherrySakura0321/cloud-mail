@@ -1,5 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { enqueueEvents, drainEvents } from '../agent/event-queue';
+import { configured } from '../agent/event-webhook';
 
 // 每个用户一个实例（按 userId 命名），全部邮件共用 ALL_EMAIL_HUB。
 // 使用 Hibernation WebSocket：空闲可休眠，连接仍保持。
@@ -26,7 +27,7 @@ export class MailHub extends DurableObject {
 				socket.close(1011, 'Delivery failed');
 			}
 		}
-		if (incoming && this.env.mcp_events_relay) {
+		if (incoming && configured(this.env)) {
 			this.ctx.waitUntil(enqueueEvents(this, payload).catch(() => console.error('MCP event enqueue failed')));
 		}
 	}

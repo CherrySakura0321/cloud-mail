@@ -1,7 +1,7 @@
 import { t } from '../i18n/i18n';
 import { requireAccess, hash } from './access';
 import { day, one, run } from './schema';
-import { callbackUrl } from './event-url';
+import { callbackUrl, trustedHosts } from './event-url';
 import { configured, open, seal, validSecret, verify, CallbackError } from './event-webhook';
 
 export const eventName = 'mail.received';
@@ -40,8 +40,9 @@ export async function eventMethod(c, a, method, p) {
 		400,
 	);
 	requireAccess(a.ids.includes(account));
-	const url = callbackUrl(delivery.url)?.href;
-	if (!url) throw new CallbackError('invalid_url');
+	const target = callbackUrl(delivery.url);
+	if (!target) throw new CallbackError('invalid_url');
+	const url = target.href;
 	// Construct the only supported argument explicitly so its canonical representation is stable.
 	const id = 'sub_' + (await hash(JSON.stringify([a.owner, a.id, url, eventName, { accountId: account }])));
 	if (method === 'events/unsubscribe') {
@@ -51,6 +52,8 @@ export async function eventMethod(c, a, method, p) {
 	const secret = delivery.secret;
 	requireAccess(validSecret(secret) && (p.ttlMs == null || (Number.isSafeInteger(p.ttlMs) && p.ttlMs > 0)), t('agent.format'), 400);
 	if (!configured(c.env)) throw new CallbackError('unavailable');
+	// A cached challenge never bypasses a change to the operator's allowlist.
+	if (!trustedHosts(c.env).includes(target.hostname)) throw new CallbackError('invalid_url');
 	const endpoint = await hash(url);
 	const previous = await one(c, 'SELECT * FROM agent_event WHERE id=? AND link=?', id, a.id);
 	const destination = { url, secret };

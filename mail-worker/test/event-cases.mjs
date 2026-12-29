@@ -1,9 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { Readable } from 'node:stream';
-import { EventEmitter } from 'node:events';
-import { forward, relay } from '../scripts/event-relay.mjs';
 
 const name = 'mail.received',
 	url = 'https://chat.example.test/secret-path?private=1';
@@ -38,8 +35,7 @@ async function scenario(t, setup) {
 	const hub = { env, ctx: { storage } };
 	const inbox = [],
 		calls = [];
-	env.mcp_events_relay = 'https://relay.example.test/deliver';
-	env.mcp_events_key = 'k'.repeat(32);
+	env.mcp_events = { network: 'cloudflare', hosts: ['chat.example.test'] };
 	env.ws = {
 		getByName: (key) => ({
 			async notify(p, incoming) {
@@ -51,42 +47,17 @@ async function scenario(t, setup) {
 		}),
 	};
 	const mock = { status: 204 };
-	const handler = relay(env.mcp_events_key, async (packet) => {
-		calls.push(packet);
-		const body = JSON.parse(packet.body);
-		return forward(
-			packet,
-			async () => [{ address: '93.184.216.34', family: 4 }],
-			(options, respond) =>
-				Object.assign(new EventEmitter(), {
-					end(bytes) {
-						const signatures = options.headers['webhook-signature'].split(' ');
-						const signed = [1, 2].some((key) => signatures.includes(signature({ ...packet, body: bytes }, key)));
-						const response = Readable.from([Buffer.from(JSON.stringify({ challenge: mock.echo ?? body.challenge }))]);
-						response.statusCode = signed ? (body.type === 'verification' ? 200 : mock.status) : 401;
-						respond(response);
-					},
-				}),
-		);
-	});
 	t.mock.method(globalThis, 'fetch', async (target, opts) => {
-		assert.equal(target, env.mcp_events_relay);
-		assert.equal(opts.redirect, 'manual');
-		const req = Object.assign(Readable.from([Buffer.from(opts.body)]), {
-			method: 'POST',
-			url: '/deliver',
-			headers: { 'x-relay-signature': opts.headers['X-Relay-Signature'] },
-		});
-		return new Promise((resolve) =>
-			handler(req, {
-				writeHead(status) {
-					this.status = status;
-				},
-				end(data) {
-					resolve(new Response(data, { status: this.status }));
-				},
-			}),
-		);
+		const { headers, body } = opts;
+		const packet = { headers, body, target, redirect: opts.redirect, method: opts.method };
+		calls.push(packet);
+		if (target !== url || opts.redirect !== 'manual') throw Error('Unexpected outbound request');
+		const signatures = headers['webhook-signature'].split(' ');
+		if (![1, 2].some((key) => signatures.includes(signature(packet, key)))) return new Response(null, { status: 401 });
+		const message = JSON.parse(body);
+		if (mock.respond) return mock.respond(message);
+		if (message.type === 'verification') return Response.json({ challenge: mock.echo ?? message.challenge });
+		return new Response(null, { status: mock.status });
 	});
 	const send = async (to = 'one@example.test') => {
 		const work = [];
@@ -118,6 +89,84 @@ async function scenario(t, setup) {
 }
 
 export function testEvents(setup) {
+	test('MCP Events fails closed without a deployed policy, including stale challenges and retries', async (t) => {
+		const { grant, env, calls, send, drain, retry, mock } = await scenario(t, setup);
+		const app = await grant();
+		const policy = env.mcp_events;
+		for (const value of [
+			undefined,
+			{ hosts: policy.hosts },
+			{ network: 'local', hosts: policy.hosts },
+			{ network: 'cloudflare', hosts: ['*'] },
+			JSON.stringify(policy),
+		]) {
+			env.mcp_events = value;
+			assert.equal((await event(app)).failure.data.reason, 'unavailable');
+		}
+		env.mcp_events = policy;
+		for (const target of [
+			'https://chat.example.test.other.test/',
+			'https://sub.chat.example.test/',
+			'https://chat.example.test:444/',
+			'https://other.test/?chat.example.test',
+		]) {
+			const r = await event(app, 1, { delivery: { url: target, mode: 'webhook', secret: secret(1) } });
+			assert.equal(r.failure.data.reason, 'invalid_url');
+		}
+		assert.equal(calls.length, 0);
+		assert.ok((await event(app)).data.id);
+		mock.status = 503;
+		await send();
+		await drain();
+		assert.equal(calls.length, 2);
+		env.mcp_events = { network: 'cloudflare', hosts: ['another.example.test'] };
+		assert.equal((await event(app)).failure.data.reason, 'invalid_url');
+		await retry();
+		await send();
+		await drain();
+		assert.equal(calls.length, 2);
+		delete env.mcp_events;
+		assert.equal((await event(app, 1, {}, 'events/unsubscribe')).status, 200);
+	});
+
+	test('MCP Events limits the verification response and never forwards redirects or credentials', async (t) => {
+		const { grant, calls, mock, send, drain } = await scenario(t, setup);
+		const app = await grant();
+		for (const respond of [
+			() => Response.redirect('https://other.example.test', 302),
+			() => new Response('not JSON'),
+			({ challenge }) => Response.json({ challenge, padding: 'x'.repeat(4096) }),
+			({ challenge }) => Response.json({ challenge }, { status: 403 }),
+		]) {
+			mock.respond = respond;
+			assert.equal((await event(app)).failure.data.reason, 'challenge_failed');
+		}
+		mock.respond = () => {
+			throw Error(url);
+		};
+		const response = await event(app);
+		assert.equal(response.failure.data.reason, 'timeout');
+		assert.ok(!JSON.stringify(response).includes('secret-path'));
+		delete mock.respond;
+		assert.ok((await event(app)).data.id);
+		await send();
+		await drain();
+		assert.equal(calls.length, 7);
+		for (const call of calls) {
+			assert.equal(call.target, url);
+			assert.equal(call.method, 'POST');
+			assert.equal(call.redirect, 'manual');
+			assert.deepEqual(Object.keys(call.headers).sort(), [
+				'Content-Type',
+				'X-MCP-Subscription-Id',
+				'webhook-id',
+				'webhook-signature',
+				'webhook-timestamp',
+			]);
+			assert.equal(call.headers['Content-Type'], 'application/json');
+			for (const value of [url, secret(1), app.token, 'private body']) assert.ok(!call.body.includes(value));
+		}
+	});
 	test('MCP Events checks URL, challenge, grants, expiration and idempotent renewal across migration', async (t) => {
 		const { grant, env, db, calls, mock, send, drain, delivered } = await scenario(t, setup);
 		const app = await grant({ readonly: true });
@@ -240,11 +289,11 @@ export function testEvents(setup) {
 		const { grant, env, db, calls, duplicate } = await scenario(t, setup);
 		const site = await grant({ site: true });
 		assert.equal((await event(site, 1)).status, 403);
-		const key = env.mcp_events_key;
-		delete env.mcp_events_key;
+		const policy = env.mcp_events;
+		delete env.mcp_events;
 		assert.equal((await event(site, 4)).failure.data.reason, 'unavailable');
 		assert.equal(calls.length, 0);
-		env.mcp_events_key = key;
+		env.mcp_events = policy;
 		assert.ok((await event(site, 4)).data.id);
 		db.exec('INSERT INTO email(email_id,user_id,account_id) VALUES(101,2,4)');
 		await duplicate({ userId: 2, accountId: 4, emailId: 101 });
@@ -288,43 +337,35 @@ export function testEvents(setup) {
 	}
 }
 
-test('HTTPS relay validates all answers at each dial, pins IP, preserves TLS identity and refuses redirects', async () => {
-	const packet = { url, headers: {}, body: '{}' };
-	const dials = [];
-	const dial = (options, cb) => {
-		dials.push(options);
-		return Object.assign(new EventEmitter(), {
-			end() {
-				cb({ statusCode: 302, destroy() {} });
-			},
-		});
-	};
-	const publicIP = { address: '93.184.216.34', family: 4 };
-	const result = await forward(packet, async () => [publicIP], dial);
-	assert.equal(result.status, 302);
-	assert.equal(dials[0].hostname, publicIP.address);
-	assert.equal(dials[0].servername, 'chat.example.test');
-	assert.equal(dials[0].headers.Host, 'chat.example.test');
-	assert.equal(dials[0].rejectUnauthorized, true);
-	assert.equal(dials[0].agent, false);
-	assert.equal(dials[0].path, '/secret-path?private=1');
-	for (const address of [
+test('MCP Events requires explicit Cloudflare policy and exact DNS hostnames', async () => {
+	const { callbackUrl, trustedHosts } = await import('../src/agent/event-url.js');
+	assert.equal(callbackUrl('https://CHAT.example.test:443/ok').hostname, 'chat.example.test');
+	for (const raw of [
+		'http://chat.example.test/',
+		'https://chat.example.test:8080/',
+		'https://chat.example.test./',
+		'https://@chat.example.test/',
+		'https://user:pass@chat.example.test/',
+		'https://chat%2eexample.test/',
+		'https://127.0.0.1/',
+		'https://2130706433/',
+		'https://0x7f000001/',
+		'https://[::ffff:7f00:1]/',
+		'https://chat.example.test/#token',
+		'https://chat.example.test\\@elsewhere.test/',
+	])
+		assert.equal(callbackUrl(raw), null, raw);
+	for (const host of [
+		'*.example.test',
+		'https://chat.example.test',
 		'127.0.0.1',
-		'168.63.129.16',
-		'169.254.169.254',
-		'192.168.0.1',
-		'100.64.0.1',
-		'0.0.0.0',
-		'10.1.1.1',
-		'::1',
-		'::ffff:127.0.0.1',
-		'fe80::1',
-		'fc00::1',
-		'2001:db8::1',
-		'2002::1',
+		'localhost',
+		'foo.local',
+		'host.internal',
+		'a..b',
+		'foo:443',
+		'foo.example/test',
 	]) {
-		const next = await forward(packet, async () => [publicIP, { address, family: address.includes(':') ? 6 : 4 }], dial);
-		assert.equal(next.reason, 'invalid_url', address);
+		assert.deepEqual(trustedHosts({ mcp_events: { network: 'cloudflare', hosts: [host] } }), []);
 	}
-	assert.equal(dials.length, 1);
 });

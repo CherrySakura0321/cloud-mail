@@ -1,5 +1,5 @@
 import { random } from './access';
-import { callbackUrl } from './event-url';
+import { callbackUrl, trustedHosts } from './event-url';
 const utf8 = new TextEncoder();
 const encode = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes)));
 const decode = (s) => Uint8Array.from(atob(s), (x) => x.charCodeAt(0));
@@ -46,16 +46,36 @@ export class CallbackError extends Error {
 	}
 }
 export function configured(env) {
-	return !!(
-		env.ws &&
-		env.jwt_secret &&
-		callbackUrl(env.mcp_events_relay) &&
-		typeof env.mcp_events_key === 'string' &&
-		env.mcp_events_key.length >= 32
-	);
+	return !!(env.ws && env.jwt_secret && trustedHosts(env).length);
 }
+
+// The only response body we need is the verification echo. Bound decoded
+// bytes even when the server omits Content-Length or sends compressed data.
+async function challengeEcho(body) {
+	if (!body) return;
+	const reader = body.getReader();
+	const bytes = new Uint8Array(4096);
+	let size = 0;
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (size + value.byteLength > bytes.length) return;
+			bytes.set(value, size);
+			size += value.byteLength;
+		}
+		return JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)))?.challenge;
+	} catch {
+		return;
+	} finally {
+		await reader.cancel().catch(() => {});
+	}
+}
+
 export async function post(env, id, { url, secret, old, until }, message) {
 	if (!configured(env)) return { reason: 'unavailable' };
+	const target = callbackUrl(url);
+	if (!target || !trustedHosts(env).includes(target.hostname)) return { reason: 'invalid_url' };
 	const at = Date.now(),
 		body = JSON.stringify(message);
 	const mid = message.eventId || 'msg_verification_' + random();
@@ -65,24 +85,22 @@ export async function post(env, id, { url, secret, old, until }, message) {
 		signatures.push('v1,' + encode(await sign(decode(s.slice(6)), mid + '.' + ts + '.' + body)));
 	}
 	const headers = { 'webhook-id': mid, 'webhook-timestamp': ts, 'webhook-signature': signatures.join(' '), 'X-MCP-Subscription-Id': id };
-	const packet = JSON.stringify({ at, url, headers, body });
-	// Only the operator-configured endpoint is fetched by the Worker.
+	// Deployed global fetch checks resolved IPs in Cloudflare's outbound proxy
+	// and uses this hostname for TLS. Never override DNS, Host, or follow a 3xx.
 	try {
-		const response = await fetch(env.mcp_events_relay, {
+		const response = await fetch(target.href, {
 			method: 'POST',
 			redirect: 'manual',
 			signal: AbortSignal.timeout(10000),
-			headers: {
-				'Content-Type': 'application/json',
-				'X-Relay-Signature': encode(await sign(utf8.encode(env.mcp_events_key), 'relay.' + packet)),
-			},
-			body: packet,
+			headers: { 'Content-Type': 'application/json', ...headers },
+			body,
 		});
-		if (!response.ok) return { reason: 'unavailable' };
-		const result = await response.json();
-		if (['invalid_url', 'timeout', 'challenge_failed'].includes(result?.reason)) return { reason: result.reason };
-		if (Number.isInteger(result?.status)) return result;
-		return { reason: 'unavailable' };
+		const { status } = response;
+		if (message.type === 'verification' && response.ok) {
+			return { status, challenge: await challengeEcho(response.body) };
+		}
+		await response.body?.cancel().catch(() => {});
+		return { status };
 	} catch {
 		return { reason: 'timeout' };
 	}

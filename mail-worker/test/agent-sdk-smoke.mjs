@@ -1,5 +1,6 @@
 // node test/agent-sdk-smoke.mjs <wrangler dry-run index.js> <directory containing @modelcontextprotocol/sdk>
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -12,7 +13,8 @@ const { ResourceUpdatedNotificationSchema } = await sdk('types');
 const scriptPath = resolve(process.argv[2]);
 const callbacks = [];
 const bothCallbacks = Promise.withResolvers();
-const relay = 'https://relay.example.test/deliver';
+const callback = 'https://chat.example.test/callback';
+const outbound = [];
 const options = {
 	host: '127.0.0.1',
 	port: 0,
@@ -30,17 +32,26 @@ const options = {
 		admin: 'admin@example.test',
 		jwt_secret: 'isolated-worker',
 		domain: ['example.test'],
-		mcp_events_relay: relay,
-		mcp_events_key: 'x'.repeat(32),
+		mcp_events: { network: 'cloudflare', hosts: ['chat.example.test'] },
 	},
 	async outboundService(request) {
-		if (request.url !== relay) return new Response(null, { status: 502 });
-		const packet = await request.json();
-		const message = JSON.parse(packet.body);
-		if (message.type === 'verification') return Response.json({ status: 200, challenge: message.challenge });
-		callbacks.push(packet.headers['X-MCP-Subscription-Id']);
+		outbound.push(request.url);
+		if (request.url === callback + '/redirect') return Response.redirect('https://blocked.example.test/', 307);
+		if (request.url !== callback || request.method !== 'POST' || request.headers.has('authorization'))
+			return new Response(null, { status: 403 });
+		const raw = await request.text();
+		const mid = request.headers.get('webhook-id');
+		const ts = request.headers.get('webhook-timestamp');
+		const signature = createHmac('sha256', Buffer.alloc(32, 1))
+			.update(mid + '.' + ts + '.' + raw)
+			.digest('base64');
+		if (request.headers.get('webhook-signature') !== 'v1,' + signature) return new Response(null, { status: 401 });
+		const message = JSON.parse(raw);
+		if (message.type === 'verification') return Response.json({ challenge: message.challenge });
+		if (message.eventId !== mid || message.name !== 'mail.received') return new Response(null, { status: 400 });
+		callbacks.push(request.headers.get('X-MCP-Subscription-Id'));
 		if (callbacks.length === 2) bothCallbacks.resolve();
-		return Response.json({ status: 204 });
+		return new Response(null, { status: 204 });
 	},
 };
 const mf = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
@@ -131,20 +142,32 @@ try {
 	console.log('PASS SDK Token + OAuth discovery, DCR, redirect, cancel, PKCE and tools/list');
 	async function subscribe(auth) {
 		const headers = { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' };
-		async function rpc(method, params = {}) {
+		async function rpc(method, params = {}, rejected = false) {
 			const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 8, method, params }) });
 			if (method === 'initialize') headers['Mcp-Session-Id'] = res.headers.get('Mcp-Session-Id');
 			const reply = await res.json();
+			if (rejected) {
+				assert.equal(reply.error?.code, -32015);
+				return;
+			}
 			assert.ok(reply.result, JSON.stringify(reply.error));
 			return reply.result;
 		}
 		assert.deepEqual((await rpc('initialize', { protocolVersion: '2025-11-25' })).capabilities.events, {});
 		const { events } = await rpc('events/list');
+		const delivery = { mode: 'webhook', url: callback, secret: 'whsec_' + Buffer.alloc(32, 1).toString('base64') };
+		if (!outbound.length) {
+			for (const target of ['https://blocked.example.test/', callback + '/redirect']) {
+				await rpc('events/subscribe', { name: events[0].name, arguments: { accountId }, delivery: { ...delivery, url: target } }, true);
+			}
+			assert.deepEqual(outbound, [callback + '/redirect']);
+			console.log('PASS direct fetch blocks unlisted destinations and never follows a 307');
+		}
 		return (
 			await rpc('events/subscribe', {
 				name: events[0].name,
 				arguments: { accountId },
-				delivery: { mode: 'webhook', url: 'https://chat.example.test/callback', secret: 'whsec_' + Buffer.alloc(32, 1).toString('base64') },
+				delivery,
 			})
 		).id;
 	}

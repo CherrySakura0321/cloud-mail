@@ -8,11 +8,18 @@
 
 ## 站长配置
 
-沿用现有 D1、KV、MailHub 和定时清理。第一次请求自动升级 D1。无需新建数据库、队列或定时任务。启用通知还需要一个由站长控制的 HTTPS 转发服务和两项 Worker 配置。未配置时订阅返回 `unavailable`，原有收信、网页通知和资源订阅照常使用。
+Cloud Mail 在已部署的 Cloudflare Worker 中直接发送通知。沿用 D1、KV、MailHub、定时清理和自动部署命令。首次请求自动升级 D1。无需另建服务或生成转发密钥。
 
-1. 在受信任的 Node.js 24.2+ 主机上保留 `mail-worker/scripts/event-relay.mjs` 和相对路径下的 `mail-worker/src/agent/event-url.js`。生成至少 32 个随机字节，编码为 Base64，作为两端相同的 `mcp_events_key`。通过密钥管理器分别注入服务环境变量和 Worker Secret。不要写进仓库或复用登录密钥。
-2. 从仓库根目录运行 `node mail-worker/scripts/event-relay.mjs`，服务只监听 `127.0.0.1:8789`。在同机 HTTPS 反向代理上仅转发 `POST /deliver`，保留原始请求体和 `X-Relay-Signature`。关闭请求体和密钥日志，限制请求大小为 16 KiB，配置限流并保持两端时钟同步。禁止出站代理和内网路由。转发服务能看到回调地址和两个编号，请使用自己管理的主机。
-3. 设置 Worker 变量 `mcp_events_relay` 为该 HTTPS 地址，例如 `https://relay.example.org/deliver`。服务校验请求签名和时间，每次建立连接都检查所有解析地址，直连已验证的公网 IP，并以原域名校验 TLS。两段请求都拒绝重定向。Cloudflare 的 [resolveOverride 对域名有同区限制](https://developers.cloudflare.com/workers/runtime-apis/request/)，无法对任意外部回调固定连接地址。
+在 **已部署 Worker** 的「设置 → 变量和机密」中添加一项 **JSON** 变量 `mcp_events`。将下面的示例主机替换为已向接收方核实的 ChatGPT 回调主机名。
+
+```json
+{"network":"cloudflare","hosts":["callback.example.invalid"]}
+```
+
+- 只填写完整主机名，省略协议、端口、路径和密钥。系统不接受通配符。上面的域名仅作占位。OpenAI 的协议示例未指定固定回调主机。无法确认主机归属时，请保持关闭。
+- 未配置时订阅返回 `unavailable`。地址不在列表时返回 `invalid_url`。移除主机后，新订阅、续期、投递和重试都会被拦截，仍可取消已有订阅。网页通知、资源订阅和补取独立运行。
+- `network` 是站长对部署环境的明确声明。**不要把此变量复制到本地调试、独立 workerd 或其他网络环境。** 本地默认关闭。测试只在拦截全部出站请求的环境模拟该配置。
+- 挑战、通知和重试都只允许 HTTPS 443。Worker 使用原域名建立 TLS 连接，拒绝重定向。目标 IP 由已部署 Worker 的[出站代理](https://developers.cloudflare.com/workers/reference/security-model/)在连接时检查。[Cloudflare 的出站 IP 保护](https://developers.cloudflare.com/workers/runtime-apis/fetch/#outbound-fetch-ip-protections)不依赖 `global_fetch_strictly_public`，无需修改该标志。
 
 回调地址与签名密钥用从 Worker 的 `jwt_secret` 派生的密钥加密保存。更换登录密钥后需要重新订阅。每次授权最长 7 天，不超过连接有效期。客户端在 `refreshBefore` 前续期。验证结果按连接和回调地址缓存 10 分钟，换签名密钥后保留 5 分钟双签名。
 
@@ -30,4 +37,4 @@ node test/agent-sdk-smoke.mjs <bundle/index.js> <node_modules>
 node test/local-d1-smoke.mjs <bundle/index.js>
 ```
 
-隔离测试使用内存数据库、Miniflare 和模拟回调，检查挑战、签名、筛选、续期、过期、取消、撤权、去重、重试、站内外收信、网页和两代资源订阅、两份旧库重复升级。没有访问真实 ChatGPT 订阅或公网回调。
+隔离测试使用内存数据库、Miniflare 和模拟回调，检查主机限制、拒绝跳转、挑战、签名、筛选、续期、过期、取消、撤权、去重、重试、站内外收信、网页和两代资源订阅、两份旧库重复升级。本地无法验证 Cloudflare 线上出站 IP 拦截、公网 TLS 和 ChatGPT 实际接收。
