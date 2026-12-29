@@ -14,6 +14,13 @@ const routes = [
         component: () => import('@/layout/index.vue'),
         children: [
             {
+                path: '/agent-consent',
+                name: 'agent-consent',
+                props: {consent:true},
+                component: () => import('@/components/AgentPanel.vue'),
+                meta: { title: 'AI 智能体', name: 'agent-consent' }
+            },
+            {
                 path: '/inbox',
                 name: 'email',
                 component: () => import('@/views/email/index.vue'),
@@ -173,6 +180,7 @@ router.beforeEach((to, from, next) => {
     const token = localStorage.getItem('token')
 
     if (!token && !to.path.startsWith('/login')) {
+        if (to.name === 'agent-consent' && /^[a-f0-9]{64}$/.test(to.query.flow)) sessionStorage.setItem('agentFlow',to.query.flow)
         return next({name: 'login'})
     }
 

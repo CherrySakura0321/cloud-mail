@@ -503,7 +503,9 @@ async function saveToken(token) {
     throw error
   })
   if (localStorage.getItem('token') !== token) return
-  await router.replace({name: 'layout'})
+  const flow = sessionStorage.getItem('agentFlow')
+  sessionStorage.removeItem('agentFlow')
+  await router.replace(flow ? {name: 'agent-consent', query:{flow}} : {name: 'layout'})
   uiStore.showNotice()
   oauthLoading.value = false;
   bindLoading.value = false;

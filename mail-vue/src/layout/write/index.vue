@@ -200,6 +200,7 @@ import sendPercent from "@/components/send-percent/index.vue"
 import {toOssDomain} from "@/utils/convert.js";
 import {formatDetailDate} from "@/utils/day.js";
 import {useSettingStore} from "@/store/setting.js";
+import http from '@/axios'
 import {userDraftStore} from "@/store/draft.js";
 import {useWriterStore} from "@/store/writer.js";
 import db from "@/db/db.js";
@@ -668,7 +669,10 @@ async function sendEmail() {
       position: 'bottom-right'
     })
 
-    if (form.draftId) {
+    if (form.cloud) {
+      http.post('/agent/draft',{action:'delete', id:form.draftId, revision:form.revision})
+        .then(()=>draftStore.refreshList++).catch(()=>ElMessage.warning('邮件已发送，草稿仍在草稿箱'))
+    } else if (form.draftId) {
       form.subject = ''
       form.content = ''
       form.receiveEmail = []
@@ -723,6 +727,9 @@ function resetForm() {
   form.sendType = ''
   form.emailId = 0
   form.draftId = null
+  delete form.cloud
+  delete form.revision
+  delete form.id
   backReply.content = ''
   backReply.subject = ''
   backReply.receiveEmail = []
@@ -825,7 +832,8 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleKeyDown);
 });
 
-function close() {
+let savingCloud=false
+async function close() {
   if (!show.value) return
   closeOpenSuggest();
 
@@ -833,6 +841,18 @@ function close() {
     form.content = safeGetContent();
   }
 
+  if(form.cloud) {
+    if(savingCloud)return
+    savingCloud=true
+    try{
+      const saved=await http.post('/agent/draft',{...form,content:safeGetContent()||form.content,action:'save',id:form.draftId})
+      if(saved.message)ElMessage.warning(saved.message)
+      draftStore.refreshList++
+      show.value=false
+      resetForm()
+    } finally {savingCloud=false}
+    return
+  }
   if (form.draftId) {
     draftStore.setDraft = {...toRaw(form)}
     show.value = false

@@ -194,6 +194,7 @@ export async function history(c, p) {
 		from: 'at>=',
 		to: 'at<=',
 		link: 'log.link=',
+		client: 'l.label=',
 		action: 'action=',
 		result: 'result=',
 		agent: 'coalesce(l.agent,log.link)=',

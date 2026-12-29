@@ -145,6 +145,10 @@ try {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
 
+    if (process.argv[5] === 'agent') {
+        const {agentWeb}=await import('./agent-web.mjs');
+        await agentWeb({page,base,env,sqlite});
+    } else {
     await page.goto(base + '/email-folder/1', { waitUntil: 'domcontentloaded' });
     const prefetched = page.waitForResponse(response => new URL(response.url()).pathname === '/api/email/message');
     await page.getByText('Fixture message', { exact: true }).hover();
@@ -353,6 +357,7 @@ try {
     assert.match(sentDraft.text, /Fixture signature/);
     assert.match(sentDraft.text, /Fixture message body/);
     console.log('PASS saved and reopened rich draft sends HTML and readable plain text to the local fixture');
+    }
     assert.deepEqual(errors, []);
 } finally {
     releaseAi?.();

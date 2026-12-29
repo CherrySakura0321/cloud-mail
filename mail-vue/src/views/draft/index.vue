@@ -20,6 +20,7 @@
       <span v-else class="send-email">({{ $t('noRecipient') }})</span>
     </template>
     <template #subject="props">
+      <el-tag v-if="props.email.cloud" size="small">云端</el-tag>
       <span v-if="props.email.subject" v-html="props.email.subjectHtml"></span>
       <span v-else>({{ $t('noSubject') }})</span>
     </template>
@@ -27,6 +28,7 @@
 </template>
 
 <script setup>
+import http from '@/axios'
 import emailScroll from "@/components/email-scroll/index.vue"
 import {emailDelete} from "@/request/email.js";
 import {starAdd, starCancel} from "@/request/star.js";
@@ -84,9 +86,10 @@ async function getEmailList() {
   else if (endDate) query = drafts.where('createTime').belowOrEqual(endDate)
   else query = drafts.orderBy('createTime')
 
+  let match = () => true
   if (keyword) {
     const matches = value => String(value ?? '').toLowerCase().includes(keyword)
-    query = query.filter(draft => {
+    match = draft => {
       switch (type) {
         case 'sender': return matches(draft.name)
         case 'senderAddress': return matches(draft.sendEmail)
@@ -99,19 +102,35 @@ async function getEmailList() {
         }
         default: return matches(draft.subject)
       }
-    })
+    }
+    query = query.filter(match)
   }
   const list = await query.reverse().toArray()
+  const remote = await http.post('/agent/draft',{action:'list'}).catch(()=>[])
+  for (const d of remote) {
+    if ((startDate && d.createTime<startDate) || (endDate && d.createTime>endDate) || !match(d)) continue
+    list.push({...d, draftId: d.id+':'+d.revision, cloud:true})
+  }
+  list.sort((a,b)=>String(b.createTime).localeCompare(String(a.createTime)))
   return {list, total: list.length}
 }
 
 async function deleteDraft(draftIds) {
-  await db.value.draft.bulkDelete(draftIds);
+  for (const key of draftIds.filter(k=>typeof k==='string' && k.includes(':'))) {
+    const [id,revision]=key.split(':')
+    await http.post('/agent/draft',{action:'delete',id,revision:Number(revision)})
+  }
+  await db.value.draft.bulkDelete(draftIds.filter(k=>typeof k!=='string'||!k.includes(':')));
   draftStore.refreshList++
 }
 
 async function jumpContent(email) {
   const database = db.value
+  if(email.cloud){
+    const d=await http.post('/agent/draft',{action:'read',id:email.id})
+    if(db.value===database)callWriter(uiStore,'openDraft',{...d,draftId:d.id,cloud:true,sendType:'',emailId:0})
+    return
+  }
   const att = await database.att.get(email.draftId)
   if (db.value === database) callWriter(uiStore, 'openDraft', { ...email, attachments: att?.attachments ?? [] })
 }

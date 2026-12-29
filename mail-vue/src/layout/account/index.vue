@@ -73,7 +73,7 @@
       </div>
 
     </el-scrollbar>
-    <el-dialog v-model="showAdd" :title="$t('addAccount')">
+    <el-dialog append-to-body v-model="showAdd" :title="$t('addAccount')">
       <div class="container">
         <el-input v-model="addForm.email" ref="addRef" type="text" :placeholder="$t('emailAccount')" autocomplete="off" @keyup.enter="submit">
           <template #append>
@@ -354,6 +354,8 @@ function changeAccount(account) {
   accountStore.currentAccount = account
 }
 
+watch(() => accountStore.agentAdd, add)
+
 function add() {
   addForm.suffix = addForm.suffix || settingStore.domainList[0]
   showAdd.value = true
@@ -501,6 +503,7 @@ function submit() {
     addLoading.value = false
     addForm.email = ''
     accounts.push(account)
+    accountStore.agentCreated = account.accountId
     verifyToken = ''
     settingStore.settings.addVerifyOpen = account.addVerifyOpen
     ElMessage({
