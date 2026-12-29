@@ -1,3 +1,5 @@
+import { cleanupAgents } from './agent/schema';
+import { protocol } from './agent/oauth';
 import cache from './infra/cache';
 import app from './hono/webs';
 import { email } from './email/email';
@@ -15,6 +17,10 @@ export default {
 	 async fetch(req, env, ctx) {
 
 		const url = new URL(req.url)
+
+		if (url.pathname === '/mcp' || url.pathname.startsWith('/oauth/') || url.pathname.startsWith('/.well-known/oauth-')) {
+			return protocol.fetch(req, env, ctx);
+		}
 
 		// WebSocket：浏览器连 /realtime，转到 MailHub Durable Object
 		if (url.pathname === '/realtime') {
@@ -55,6 +61,7 @@ export default {
 		}
 
 		await cache({ env }).clearExpired();
+		await cleanupAgents(env);
 		await verifyRecordService.clearRecord({ env })
 		await userService.resetDaySendCount({ env })
 		await emailService.autoClean({ env })

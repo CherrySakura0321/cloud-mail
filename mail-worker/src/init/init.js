@@ -1,3 +1,4 @@
+import { migrateAgents } from '../agent/schema';
 import { seedAiPermissions, seedFolderPermissions } from './permissions';
 
 async function tableColumns(db, table) {
@@ -59,6 +60,7 @@ const dbInit = {
 		}
 		await this.intDB(c);
 		await this.migrateSchema(db);
+		await migrateAgents(db);
 	},
 
 	async migrateSchema(db) {
