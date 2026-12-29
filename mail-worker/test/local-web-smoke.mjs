@@ -125,7 +125,7 @@ try {
         return url.startsWith(base + '/') ? route.continue() : route.abort();
     });
     await context.addInitScript(({value, lang}) => {
-        localStorage.setItem('token', value);
+        if (!sessionStorage.getItem('fixtureLogin')) localStorage.setItem('token', value);
         localStorage.setItem('setting', JSON.stringify({ lang }));
         Object.defineProperty(navigator, 'clipboard', {
             value: {

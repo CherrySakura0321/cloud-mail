@@ -1,3 +1,4 @@
+import cryptoUtils from '../src/utils/crypto-utils.js';
 import assert from 'node:assert/strict';
 import { protocol } from '../src/agent/transport.js';
 import { hash } from '../src/agent/access.js';
@@ -43,7 +44,20 @@ export async function agentWeb({ page, base, env, sqlite }) {
 		code_challenge: await hash('a'.repeat(48)),
 	});
 	const auth = await protocol.request(base + '/oauth/authorize?' + params, {}, env);
+	const password = 'isolated-browser';
+	const record = await cryptoUtils.hashPassword(password);
+	sqlite.prepare('UPDATE user SET password=?,salt=? WHERE user_id=1').run(record.hash, record.salt);
+	await page.evaluate(() => {
+		sessionStorage.setItem('fixtureLogin', '1');
+		localStorage.removeItem('token');
+	});
 	await page.goto(base + auth.headers.get('location'), { waitUntil: 'domcontentloaded' });
+	await page.waitForURL(/\/login$/);
+	await page.locator('#login-box input[type=text]:visible').first().fill('admin');
+	await page.locator('#login-box input[type=password]:visible').first().fill(password);
+	await page.locator('#login-box .btn:visible').first().click();
+	await page.waitForURL(/agent-consent/);
+	console.log('PASS signed-out OAuth returns to consent after browser login');
 	await text('Example desktop').waitFor();
 	await text('管理全站').click();
 	await text('此客户端能查看全站邮件、删除用户和修改系统设置，执行前不会再询问你。').waitFor();
