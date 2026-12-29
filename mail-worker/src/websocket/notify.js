@@ -18,7 +18,7 @@ export function notifyMailWs(env, ctx, emailRow) {
 
 	const tasks = [];
 	if (emailRow?.userId) {
-		tasks.push(env.ws.getByName(String(emailRow.userId)).notify(payload));
+		tasks.push(env.ws.getByName(String(emailRow.userId)).notify(payload, true));
 	}
 	tasks.push(env.ws.getByName(ALL_EMAIL_HUB).notify(payload));
 

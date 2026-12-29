@@ -10,6 +10,9 @@ const { Client } = await sdk('client/index');
 const { StreamableHTTPClientTransport } = await sdk('client/streamableHttp');
 const { ResourceUpdatedNotificationSchema } = await sdk('types');
 const scriptPath = resolve(process.argv[2]);
+const callbacks = [];
+const bothCallbacks = Promise.withResolvers();
+const relay = 'https://relay.example.test/deliver';
 const options = {
 	host: '127.0.0.1',
 	port: 0,
@@ -22,8 +25,23 @@ const options = {
 	d1Databases: ['db'],
 	kvNamespaces: ['kv'],
 	durableObjects: { ws: { className: 'MailHub', useSQLite: true } },
-	bindings: { password: 'isolated-password', admin: 'admin@example.test', jwt_secret: 'isolated-worker', domain: ['example.test'] },
-	outboundService: () => new Response(null, { status: 502 }),
+	bindings: {
+		password: 'isolated-password',
+		admin: 'admin@example.test',
+		jwt_secret: 'isolated-worker',
+		domain: ['example.test'],
+		mcp_events_relay: relay,
+		mcp_events_key: 'x'.repeat(32),
+	},
+	async outboundService(request) {
+		if (request.url !== relay) return new Response(null, { status: 502 });
+		const packet = await request.json();
+		const message = JSON.parse(packet.body);
+		if (message.type === 'verification') return Response.json({ status: 200, challenge: message.challenge });
+		callbacks.push(packet.headers['X-MCP-Subscription-Id']);
+		if (callbacks.length === 2) bothCallbacks.resolve();
+		return Response.json({ status: 204 });
+	},
 };
 const mf = new Miniflare(convertV4MiniflareOptions ? convertV4MiniflareOptions(options) : options);
 const clients = [];
@@ -111,6 +129,27 @@ try {
 	const first = await connect(false),
 		second = await connect(true);
 	console.log('PASS SDK Token + OAuth discovery, DCR, redirect, cancel, PKCE and tools/list');
+	async function subscribe(auth) {
+		const headers = { Authorization: 'Bearer ' + auth, 'Content-Type': 'application/json' };
+		async function rpc(method, params = {}) {
+			const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id: 8, method, params }) });
+			if (method === 'initialize') headers['Mcp-Session-Id'] = res.headers.get('Mcp-Session-Id');
+			const reply = await res.json();
+			assert.ok(reply.result, JSON.stringify(reply.error));
+			return reply.result;
+		}
+		assert.deepEqual((await rpc('initialize', { protocolVersion: '2025-11-25' })).capabilities.events, {});
+		const { events } = await rpc('events/list');
+		return (
+			await rpc('events/subscribe', {
+				name: events[0].name,
+				arguments: { accountId },
+				delivery: { mode: 'webhook', url: 'https://chat.example.test/callback', secret: 'whsec_' + Buffer.alloc(32, 1).toString('base64') },
+			})
+		).id;
+	}
+	const links = [await subscribe(key.token), await subscribe(tokens.access_token)];
+	assert.notEqual(...links);
 	const uri = (await first.listResources()).resources[0].uri;
 	const received = [0, 0];
 	for (const [i, client] of [first, second].entries()) {
@@ -150,8 +189,13 @@ try {
 	assert.equal((await browserNotice).accountId, accountId);
 	browserSocket.close();
 	console.log('PASS browser realtime WebSocket alongside MCP subscriptions');
-	await new Promise((r) => setTimeout(r, 600));
+	await Promise.race([
+		bothCallbacks.promise,
+		new Promise((_, reject) => setTimeout(() => reject(Error('Missing MailHub event')), 10000).unref()),
+	]);
 	assert.deepEqual(received, [1, 1]);
+	assert.deepEqual([...callbacks].sort(), [...links].sort());
+	console.log('PASS Token and OAuth received one signed MCP event each through MailHub');
 	await first.close();
 	await db
 		.prepare(
@@ -177,11 +221,13 @@ try {
 	await db.prepare("UPDATE agent_link SET expires=0 WHERE kind='oauth'").run();
 	await second.listTools();
 	assert.notEqual(tokens.refresh_token, previous);
+	assert.equal(await subscribe(tokens.access_token), links[1]);
 	const revoke = await fetch(base + '/oauth/revoke', {
 		method: 'POST',
 		body: new URLSearchParams({ client_id: info.client_id, token: tokens.refresh_token }),
 	});
 	assert.equal(revoke.status, 200);
+	assert.equal((await db.prepare('SELECT count(*) n FROM agent_event').first()).n, 1);
 	const status = async (value) => (await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + value } })).status;
 	assert.equal(await status(tokens.access_token), 401);
 	assert.equal(await status(token), 401);
@@ -234,6 +280,7 @@ try {
 	assert.equal(notification.params.uri, uri);
 	assert.ok(!JSON.stringify(notification).includes('Local'));
 	await web('agent/change', { agent, action: 'remove', account: accountId });
+	assert.equal((await db.prepare('SELECT count(*) n FROM agent_event').first()).n, 0);
 	assert.equal((await event()).result.resultType, 'complete');
 	assert.equal(await status(key.token), 403);
 	await reader.cancel();

@@ -16,6 +16,28 @@ export async function migrateAgents(db) {
    digest TEXT UNIQUE, refresh TEXT UNIQUE, expires INTEGER NOT NULL, created INTEGER NOT NULL,
    used INTEGER, revoked INTEGER DEFAULT 0, cursor INTEGER NOT NULL)`,
 		'CREATE INDEX IF NOT EXISTS agent_links ON agent_link(agent)',
+		`CREATE TABLE IF NOT EXISTS agent_event (
+ id TEXT PRIMARY KEY, link TEXT NOT NULL, account INTEGER NOT NULL, endpoint TEXT NOT NULL,
+ sealed TEXT NOT NULL, verified INTEGER NOT NULL, expires INTEGER NOT NULL, after_id INTEGER NOT NULL)`,
+		'CREATE INDEX IF NOT EXISTS event_account ON agent_event(account,expires)',
+		'CREATE INDEX IF NOT EXISTS event_link ON agent_event(link,endpoint)',
+		`CREATE TABLE IF NOT EXISTS agent_event_job (
+ sub TEXT NOT NULL, email INTEGER NOT NULL, owner INTEGER NOT NULL, occurred INTEGER NOT NULL,
+ due INTEGER, attempts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sub,email))`,
+		'CREATE INDEX IF NOT EXISTS event_due ON agent_event_job(owner,due)',
+		`CREATE TRIGGER IF NOT EXISTS event_stop AFTER DELETE ON agent_event BEGIN
+ DELETE FROM agent_event_job WHERE sub=OLD.id; END`,
+		`CREATE TRIGGER IF NOT EXISTS event_unlink AFTER UPDATE OF revoked ON agent_link WHEN NEW.revoked!=0 BEGIN
+ DELETE FROM agent_event WHERE link=OLD.id; END`,
+		`CREATE TRIGGER IF NOT EXISTS event_disable AFTER UPDATE OF disabled ON agent WHEN NEW.disabled!=0 BEGIN
+ DELETE FROM agent_event WHERE link IN (SELECT id FROM agent_link WHERE agent=OLD.id); END`,
+		`CREATE TRIGGER IF NOT EXISTS event_remove AFTER DELETE ON agent_scope BEGIN
+ DELETE FROM agent_event WHERE account=OLD.account AND link IN (SELECT id FROM agent_link WHERE agent=OLD.agent); END`,
+		...['DELETE', 'UPDATE OF user_id,email,is_del,status'].map(
+			(event, i) => `CREATE TRIGGER IF NOT EXISTS event_account_${i} AFTER ${event} ON account
+ ${i ? 'WHEN NEW.user_id!=OLD.user_id OR NEW.email!=OLD.email OR NEW.is_del!=0 OR NEW.status!=0' : ''}
+ BEGIN DELETE FROM agent_event WHERE account=OLD.account_id; END`,
+		),
 		`CREATE TABLE IF NOT EXISTS agent_client(id TEXT PRIMARY KEY, metadata TEXT NOT NULL, expires INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS agent_flow(id TEXT PRIMARY KEY, data TEXT NOT NULL, expires INTEGER NOT NULL, link TEXT)`,
 		`CREATE TABLE IF NOT EXISTS agent_session(id TEXT PRIMARY KEY, link TEXT NOT NULL, subscribed INTEGER DEFAULT 0, expires INTEGER NOT NULL)`,
@@ -63,6 +85,15 @@ export const run = (c, ...args) => stmt(c, ...args).run();
 export async function cleanupAgents(env) {
 	const now = Date.now();
 	await env.db.batch([
+		stmt(
+			{ env },
+			`DELETE FROM agent_event WHERE expires<=? OR link IN
+ (SELECT id FROM agent_link WHERE revoked=1 OR (kind='token' AND expires<=?) OR (kind='oauth' AND coalesce(used,created)<=?))`,
+			now,
+			now,
+			now - 30 * day,
+		),
+		stmt({ env }, 'DELETE FROM agent_event_job WHERE due IS NULL AND occurred<=?', now - day),
 		stmt({ env }, 'DELETE FROM agent_log WHERE at<=?', now - 30 * day),
 		...['agent_client', 'agent_flow', 'agent_session'].map((t) => stmt({ env }, `DELETE FROM ${t} WHERE expires<=?`, now)),
 		stmt(

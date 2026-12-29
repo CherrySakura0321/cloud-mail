@@ -106,7 +106,7 @@ export async function current(c, digest) {
 	const now = Date.now();
 	const row = await one(
 		c,
-		`SELECT l.id,l.agent,l.accounts,l.readonly,l.kind,l.used,a.owner,a.sender,a.site,u.email,(SELECT send_type FROM role WHERE role_id=u.type) sendType
+		`SELECT l.id,l.agent,l.accounts,l.readonly,l.kind,l.used,l.created,l.expires,a.owner,a.sender,a.site,u.email,(SELECT send_type FROM role WHERE role_id=u.type) sendType
  FROM agent_link l JOIN agent a ON a.id=l.agent JOIN user u ON u.user_id=a.owner
  WHERE digest=? AND issuer=? AND expires>? AND revoked=0 AND disabled=0 AND u.status=0 AND u.is_del=0
  AND (kind='token' OR coalesce(used,created)>?)`,

@@ -1,5 +1,12 @@
 import domainUtils from '../utils/domain-uitls';
 
+// Include the first request. MCP schedules subsequent attempts in MailHub
+// so retrying a callback never keeps the incoming message handler open.
+export function webhookAttempts(retry) {
+	const count = Number(retry);
+	return Number.isFinite(count) && count > 0 ? 1 + Math.floor(count) : 1;
+}
+
 const webhookService = {
 
 	async sendEmail(c, emailRow, webhookUrl, retry = 0, webhookSecret) {
@@ -10,10 +17,7 @@ const webhookService = {
 			return;
 		}
 
-		retry = Number(retry);
-		if (isNaN(retry) || retry < 0) {
-			retry = 0;
-		}
+		const attempts = webhookAttempts(retry);
 
 		const headers = {
 			'Content-Type': 'application/json'
@@ -38,7 +42,7 @@ const webhookService = {
 
 		let lastError = '';
 
-		for (let i = 0; i <= retry; i++) {
+		for (let i = 0; i < attempts; i++) {
 			try {
 				const res = await fetch(webhookUrl, {
 					method: 'POST',

@@ -114,6 +114,8 @@ try {
         for (let attempt = 0; attempt < 2; attempt++) {
             await kv.delete(KvConst.SETTING);
             assert.equal((await request(endpoint, '/setting/websiteConfig')).code, 200);
+            assert.equal(await db.prepare("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('agent_event','agent_event_job')").first('count(*)'), 2);
+            assert.equal(await db.prepare("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name='event_stop'").first('count(*)'), 1);
         }
         assert.equal(await db.prepare("SELECT count(*) FROM perm WHERE perm_key LIKE 'ai:%'").first('count(*)'), 5);
         if (name !== 'fresh') {

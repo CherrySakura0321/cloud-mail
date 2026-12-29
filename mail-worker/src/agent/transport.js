@@ -4,6 +4,8 @@ import { protocol, challenge } from './oauth';
 import { current, hash, audit, requireAccess } from './access';
 import { catalog, validate } from './tools';
 import { changes } from './mail';
+import { eventMethod } from './events';
+import { CallbackError } from './event-webhook';
 import { one, run, day } from './schema';
 import settingService from '../service/setting-service';
 import BizError from '../error/biz-error';
@@ -129,7 +131,7 @@ protocol.all('/mcp', async (c) => {
 			await run(c, 'UPDATE agent_link SET used=? WHERE id=? AND revoked=0', Date.now(), a.id);
 		}
 		const instructions = t('agent.instructions');
-		const capabilities = { tools: {}, resources: { subscribe: !!c.env.ws } };
+		const capabilities = { tools: {}, resources: { subscribe: !!c.env.ws }, events: {} };
 		if (method === 'server/discover' && latest)
 			return ok({ supportedVersions: [modern], capabilities, _meta: { 'io.modelcontextprotocol/serverInfo': serverInfo }, instructions });
 		if (method === 'initialize' && !latest) {
@@ -144,6 +146,12 @@ protocol.all('/mcp', async (c) => {
 			});
 		}
 		if (!latest && !s) return failure(c, id, 400, -32600, t('agent.init'));
+		if (['events/list', 'events/subscribe', 'events/unsubscribe'].includes(method)) {
+			action = method;
+			const result = await eventMethod(c, a, method, p);
+			await audit(c, a.owner, a.id, action);
+			return ok(result);
+		}
 		if (method === 'ping') return ok({});
 		if (method === 'resources/list') return ok({ resources: [{ name: t('agent.resource'), uri, mimeType: 'application/json' }] });
 		if (method === 'resources/templates/list') return ok({ resourceTemplates: [] });
@@ -175,6 +183,16 @@ protocol.all('/mcp', async (c) => {
 		return ok({ content: [{ type: 'text', text: JSON.stringify(result) }] });
 	} catch (err) {
 		if (action && actor) await audit(c, actor.owner, actor.id, action, 'failed').catch(() => {});
+		if (err instanceof CallbackError)
+			return c.json({
+				jsonrpc,
+				id,
+				error: {
+					code: -32015,
+					message: t(err.reason === 'unavailable' ? 'agent.eventsUnavailable' : 'agent.callback'),
+					data: { reason: err.reason },
+				},
+			});
 		const status = err instanceof BizError ? ([401, 403].includes(err.code) ? err.code : 400) : 500;
 		if (action && status === 400 && err instanceof BizError && err.code !== 400) {
 			return c.json({

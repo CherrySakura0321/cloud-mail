@@ -47,7 +47,7 @@ async function setup(t) {
 		const { data, code, message } = await web('link', { ...p, agent, label: 'app', readonly }, who);
 		assert.equal(code, 200, message);
 		const { id, token } = data;
-		const rpc = async (method, name, args, bearer = token, lang = 'zh') => {
+		const rpc = async (method, name, args, bearer = token, lang = 'zh', params = {}) => {
 			const version = '2026-07-28';
 			const response = await protocol.request(
 				'http://localhost/mcp',
@@ -65,7 +65,7 @@ async function setup(t) {
 						jsonrpc: '2.0',
 						id: 1,
 						method,
-						params: { name, arguments: args, _meta: { 'io.modelcontextprotocol/protocolVersion': version } },
+						params: { name, arguments: args, ...params, _meta: { 'io.modelcontextprotocol/protocolVersion': version } },
 					}),
 				},
 				env,
@@ -75,6 +75,7 @@ async function setup(t) {
 			return {
 				status: response.status,
 				error: r.error?.message,
+				...(method.startsWith('events/') ? { failure: r.error } : {}),
 				data: r.result?.content ? JSON.parse(r.result.content[0].text) : r.result,
 			};
 		};
@@ -96,6 +97,8 @@ async function setup(t) {
 	}
 	return { grant, db, env, web, receive, user, admin, delivered };
 }
+import { testEvents } from './event-cases.mjs';
+testEvents(setup);
 test('personal scope intersects current ownership, client selection, role, state and expiry', async (t) => {
 	const { grant, db, web, receive, env } = await setup(t);
 	const rw = await grant({ accounts: [1, 2] }),
