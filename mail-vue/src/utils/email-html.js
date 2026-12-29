@@ -21,7 +21,7 @@ export function emailTextFromHtml(html) {
     template.innerHTML = html ?? ''
     for (const node of template.content.querySelectorAll('script, style, title')) node.remove()
     for (const node of template.content.querySelectorAll('br')) node.replaceWith('\n')
-    for (const node of template.content.querySelectorAll('div, p, li, tr, blockquote')) node.append('\n')
+    for (const node of template.content.querySelectorAll('div, p, li, tr, blockquote, h1, h2, h3, h4, h5, h6, pre')) node.append('\n')
     return template.content.textContent.trim()
 }
 

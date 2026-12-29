@@ -22,7 +22,42 @@ sqlite.exec(`
                (2, 1, 1, 'Second fixture', 'sender@example.test', 'Second body', 1);
 `);
 await init();
-env.ai = { async run() { return { response: 'Draft line <b>literal text</b>' }; } };
+let nextAi = { parts: [] };
+let lastAiMessages;
+let releaseAi;
+let sentDraft;
+env.ai = {
+    async run(_model, { messages }) {
+        lastAiMessages = messages;
+        return modelStream(nextAi);
+    },
+};
+
+function modelStream({ parts, pause }) {
+    const events = parts.map(response => 'data: ' + JSON.stringify({ response }) + '\n\n');
+    events.push('data: [DONE]\n\n');
+    const encoder = new TextEncoder();
+    let index = 0;
+    let cancelled = false;
+    return new ReadableStream({
+        async pull(controller) {
+            if (index === 1 && pause) await pause;
+            if (cancelled) return;
+            if (index === events.length) return controller.close();
+            const bytes = encoder.encode(events[index++]);
+            controller.enqueue(bytes.slice(0, 7));
+            controller.enqueue(bytes.slice(7));
+        },
+        cancel() { cancelled = true; },
+    });
+}
+
+function pauseAi(parts) {
+    const { promise, resolve } = Promise.withResolvers();
+    nextAi = { parts, pause: promise };
+    releaseAi = resolve;
+}
+
 const token = await session(1, env.admin);
 const mimetypes = new Map([
     ['.html', 'text/html'], ['.css', 'text/css'], ['.js', 'text/javascript'],
@@ -38,6 +73,12 @@ const server = createServer(async (req, res) => {
                 const chunks = [];
                 for await (const value of req) chunks.push(value);
                 init.body = Buffer.concat(chunks);
+            }
+            if (localUrl.pathname === '/email/send' && req.method === 'POST') {
+                sentDraft = JSON.parse(init.body.toString());
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ code: 200, data: [{ emailId: 99, subject: sentDraft.subject }] }));
+                return;
             }
             const response = await app.fetch(new Request(localUrl, init), env);
             res.writeHead(response.status, Object.fromEntries(response.headers));
@@ -65,10 +106,27 @@ try {
         args: ['--disable-background-networking', '--disable-component-update', '--renderer-process-limit=2']
     });
     const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' });
-    await context.route('**/*', route => route.request().url().startsWith(base + '/') ? route.continue() : route.abort());
+    const imageRequests = [];
+    await context.route('**/*', route => {
+        const url = route.request().url();
+        if (url.startsWith('https://tracking.fixture.invalid/')) imageRequests.push(url);
+        return url.startsWith(base + '/') ? route.continue() : route.abort();
+    });
     await context.addInitScript(value => {
         localStorage.setItem('token', value);
         localStorage.setItem('setting', JSON.stringify({ lang: 'en' }));
+        Object.defineProperty(navigator, 'clipboard', {
+            value: {
+                async write([item]) {
+                    if (window.fixturePlainClipboard) throw new Error('Fixture only accepts text');
+                    window.fixtureClipboard = {
+                        html: await (await item.getType('text/html')).text(),
+                        text: await (await item.getType('text/plain')).text(),
+                    };
+                },
+                async writeText(text) { window.fixtureClipboard = { text }; },
+            },
+        });
     }, token);
     const page = await context.newPage();
     page.setDefaultTimeout(4500);
@@ -135,20 +193,135 @@ try {
     await page.locator('.trend-line canvas').waitFor({ state: 'attached' });
     console.log('PASS report navigation and chart rendering');
 
+    async function openAi(container, action) {
+        await page.locator(container).getByRole('button', { name: 'AI actions', exact: true }).click();
+        await page.locator('.ai-action-item:visible').getByText(action, { exact: true }).click();
+        return page.getByRole('dialog', { name: action, exact: true });
+    }
+
+    async function generate() {
+        const dialog = await openAi('.write-box', 'AI Generate');
+        await dialog.locator('textarea').fill('Write a test message');
+        await dialog.getByRole('button', { name: 'AI Generate', exact: true }).click();
+        return dialog;
+    }
+
     await page.getByRole('button', { name: 'Compose' }).click();
-    await page.locator('iframe.tox-edit-area__iframe').waitFor();
-    await page.locator('.write-box .button-item .att-add').last().click();
-    await page.getByText('AI Generate', { exact: true }).click();
-    await page.getByRole('dialog', { name: 'AI Generate' }).locator('textarea').fill('Write a test message');
-    await page.getByRole('dialog', { name: 'AI Generate' }).getByRole('button', { name: 'AI Generate' }).click();
-    await page.getByRole('dialog', { name: 'AI Generate' }).getByText('Draft line <b>literal text</b>', { exact: true }).waitFor();
-    await page.getByRole('dialog', { name: 'AI Generate' }).getByRole('button', { name: /insert/i }).click();
     const body = page.frameLocator('iframe.tox-edit-area__iframe').locator('body');
-    await body.getByText('Draft line <b>literal text</b>', { exact: true }).waitFor();
+    await body.waitFor();
+    const plain = 'Draft line one\nDraft line <b>literal text</b>';
+    nextAi = { parts: [plain] };
+    let aiDialog = await generate();
+    await aiDialog.locator('.ai-text br').waitFor({ state: 'attached' });
+    await page.evaluate(() => { window.fixturePlainClipboard = true; });
+    await aiDialog.getByRole('button', { name: 'Copy', exact: true }).click();
+    await page.waitForFunction(() => window.fixtureClipboard?.text?.startsWith('Draft line one'));
+    assert.deepEqual(await page.evaluate(() => window.fixtureClipboard), { text: plain });
+    await aiDialog.getByRole('button', { name: 'Insert to Editor', exact: true }).click();
+    await body.getByText(/literal text/).waitFor();
     assert.equal(await body.locator('b').count(), 0);
-    console.log('PASS AI stream playback and escaped TinyMCE insertion');
+    assert.equal((await body.innerText()).trim(), plain);
+    console.log('PASS multiline plain AI text and clipboard fallback');
+
+    pauseAi([
+        '## Delivery details\n\nFirst **bol',
+        'd** and *italic*.\n\n- An item\n- Another item\n\n3. A step\n4. The next step\n\n> Quoted detail\n\n',
+        'Use `inline` code.\n\n```js\nconst count = 1\n```\n\n' +
+            '[Delivery link](https://example.test/details) [Email team](mailto:team@example.test)\n\n' +
+            '[Unsafe](javascript:void(0)) [Embedded](data:text/html,blocked) [Relative](/ignored)\n\n' +
+            '![image label](https://tracking.fixture.invalid/markdown.png)\n\n' +
+            '<img src="https://tracking.fixture.invalid/raw.png" onerror="void(0)">',
+    ]);
+    aiDialog = await generate();
+    const preview = aiDialog.locator('.ai-text');
+    await preview.getByRole('heading', { name: 'Delivery details' }).waitFor();
+    assert.equal(await preview.locator('strong').count(), 0);
+    assert.equal(await aiDialog.getByRole('button', { name: 'Insert to Editor', exact: true }).count(), 0);
+    releaseAi();
+    await aiDialog.getByRole('button', { name: 'Insert to Editor', exact: true }).waitFor();
+
+    const formats = ['h2', 'p > strong', 'p > em', 'ul > li', 'ol[start="3"] > li', 'blockquote', 'p > code', 'pre > code'];
+    for (const selector of formats) assert.ok(await preview.locator(selector).count(), selector);
+    assert.equal(await preview.locator('ul').evaluate(list => getComputedStyle(list).listStyleType), 'disc');
+    assert.equal(await preview.locator('ol').evaluate(list => getComputedStyle(list).listStyleType), 'decimal');
+    const hrefs = await preview.locator('a[href]').evaluateAll(links => links.map(link => link.getAttribute('href')));
+    assert.deepEqual(hrefs, ['https://example.test/details', 'mailto:team@example.test']);
+    assert.equal(await preview.locator('img, [src], [onerror]').count(), 0);
+    await page.setViewportSize({ width: 390, height: 760 });
+    await page.evaluate(() => document.documentElement.classList.add('dark'));
+    const bounds = await aiDialog.boundingBox();
+    assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390);
+    await page.evaluate(() => { window.fixturePlainClipboard = false; });
+    await aiDialog.getByRole('button', { name: 'Copy', exact: true }).click();
+    await page.waitForFunction(() => window.fixtureClipboard?.html?.includes('<h2>Delivery details</h2>'));
+    assert.match((await page.evaluate(() => window.fixtureClipboard)).text, /First bold and italic/);
+    await aiDialog.getByRole('button', { name: 'Insert to Editor', exact: true }).click();
+    await body.locator('h2').getByText('Delivery details', { exact: true }).waitFor();
+    for (const selector of formats) assert.ok(await body.locator(selector).count(), selector);
+    assert.equal(await body.locator('img, [onerror]').count(), 0);
+    assert.deepEqual(imageRequests, []);
+    console.log('PASS safe streamed Markdown preview, rich clipboard, narrow dark dialog and editable TinyMCE markup');
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(base + '/inbox/messages/1', { waitUntil: 'domcontentloaded' });
+    nextAi = { parts: ['## Translation preview'] };
+    aiDialog = await openAi('.header-actions', 'AI Translate');
+    await aiDialog.getByRole('heading', { name: 'Translation preview' }).waitFor();
+    pauseAi(['## Regenerated translation', '\n\nLate cancelled text']);
+    await aiDialog.getByRole('button', { name: 'Regenerate', exact: true }).click();
+    await aiDialog.getByRole('heading', { name: 'Regenerated translation' }).waitFor();
+    await aiDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await aiDialog.waitFor({ state: 'hidden' });
+    releaseAi();
+
+    nextAi = { parts: ['## Reply draft\n\nA **draft** answer.'] };
+    aiDialog = await openAi('.header-actions', 'AI Reply');
+    await aiDialog.getByRole('button', { name: 'Insert to Editor', exact: true }).click();
+    await body.getByRole('heading', { name: 'Reply draft' }).waitFor();
+    const original = body.locator('[data-mail-quote="body"]');
+    await original.getByText('Fixture message body').waitFor();
+    await page.evaluate(() => {
+        const textarea = document.querySelector('.write-box .editor-box textarea');
+        const editor = window.tinymce.get(textarea.id);
+        const quote = editor.getBody().querySelector('[data-mail-quote="body"]');
+        const wrapper = editor.getDoc().createElement('div');
+        quote.before(wrapper);
+        wrapper.append(quote);
+        wrapper.insertAdjacentHTML(
+            'afterend', '<div>Keep this closing<br>--&nbsp;<br>Fixture signature</div>'
+        );
+        editor.dispatch('change');
+    });
+    nextAi = { parts: ['## Revised body\n\nFirst line\nSecond line with **approval**.'] };
+    aiDialog = await openAi('.write-box', 'AI Polish');
+    await aiDialog.getByRole('button', { name: 'Replace Body', exact: true }).click();
+    assert.match(lastAiMessages[1].content, /A draft answer/);
+    assert.doesNotMatch(lastAiMessages[1].content, /Fixture message body|Fixture signature/);
+    await body.getByRole('heading', { name: 'Revised body' }).waitFor();
+    await body.getByText('Fixture signature').waitFor();
+    await original.getByText('Fixture message body').waitFor();
+    assert.equal(await body.getByText('Late cancelled text').count(), 0);
+    console.log('PASS regenerate and cancel, and rich reply and polish preserve the quotation and signature');
+
+    await page.locator('.write-box .title > div').last().click();
+    await page.locator('.el-message-box').getByRole('button', { name: 'Confirm', exact: true }).click();
+    await page.locator('.write-box').waitFor({ state: 'hidden' });
+    await page.goto(base + '/drafts', { waitUntil: 'domcontentloaded' });
+    await page.getByText('Re: Fixture message', { exact: true }).click();
+    await body.getByRole('heading', { name: 'Revised body' }).waitFor();
+    await body.locator('strong').getByText('approval').waitFor();
+    await page.locator('.write-box').getByRole('button', { name: 'Reply', exact: true }).click();
+    await page.getByText('Send successful', { exact: true }).waitFor();
+    assert.match(sentDraft.content, /<h2>Revised body<\/h2>/);
+    assert.match(sentDraft.content, /<strong>approval<\/strong>/);
+    assert.match(sentDraft.content, /data-mail-quote="body"/);
+    assert.match(sentDraft.text, /First line\nSecond line with approval/);
+    assert.match(sentDraft.text, /Fixture signature/);
+    assert.match(sentDraft.text, /Fixture message body/);
+    console.log('PASS saved and reopened rich draft sends HTML and readable plain text to the local fixture');
     assert.deepEqual(errors, []);
 } finally {
+    releaseAi?.();
     await browser?.close();
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

@@ -58,13 +58,21 @@ test('AI forwards complete events with UTF-8 across chunks and returns stream er
 	sqlite.exec(`INSERT INTO user (user_id, email, password, salt) VALUES (1, 'one@example.test', '', '');
 		INSERT INTO role_perm (role_id, perm_id) SELECT 1, perm_id FROM perm WHERE perm_key = 'ai:use';`);
 	const authorization = await session(1, 'one@example.test');
-	env.ai = { async run() { return chunks(21, 1, 4, 2); } };
+	let systemPrompt;
+	env.ai = { async run(_model, { messages }) {
+		systemPrompt = messages[0].content;
+		return chunks(21, 1, 4, 2);
+	} };
 	const post = body => request('/ai/chat', { authorization, method: 'POST', body });
 	const response = await post({ action: 'generate', prompt: 'A short message' });
 	assert.match(response.headers.get('content-type'), /^text\/event-stream/);
 	const events = [];
 	for await (const data of readEventData(response.body)) events.push(data);
 	assert.deepEqual(events, ['{"content":"邮"}', '{"content":"件"}', '[DONE]']);
+	assert.match(systemPrompt, /email-friendly Markdown/);
+	const report = await post({ action: 'report', content: 'Fixture statistics' });
+	await report.text();
+	assert.doesNotMatch(systemPrompt, /email-friendly Markdown/);
 	assert.equal((await post({ action: 'generate', prompt: '' })).code, 400);
 	env.ai = { async run() { throw new Error('private upstream data'); } };
 	const failed = await post({ action: 'reply', content: 'Reply context' });

@@ -23,7 +23,9 @@
       <Icon class="icon" v-if="!allMail && !isTrash" v-perm="'email:send'"  @click="openForward" icon="iconoir:arrow-up-right" width="20" height="20" />
       <el-popover v-if="!allMail && !isTrash && (hasPerm('ai:use') || hasPerm('ai:classify') || hasPerm('ai:tag'))" placement="bottom" trigger="click" :width="120" v-model:visible="aiPopoverVisible">
         <template #reference>
-          <Icon class="icon" icon="fluent:brain-sparkle-24-regular" width="20" height="20" />
+          <button type="button" class="mail-action icon" :aria-label="t('aiActions')">
+            <Icon icon="fluent:brain-sparkle-24-regular" width="20" height="20" aria-hidden="true" />
+          </button>
         </template>
         <div class="ai-action-list">
           <div class="ai-action-item" v-perm="'ai:use'" @click="triggerAiAction('translate')">{{ $t('aiTranslate') }}</div>

@@ -1,12 +1,12 @@
 <template>
-  <el-dialog v-model="visible" :title="dialogTitle" width="600px" :before-close="handleClose" class="ai-dialog" @opened="onOpened">
+  <el-dialog v-model="visible" :title="dialogTitle" width="min(600px, calc(100% - 24px))" :before-close="handleClose" class="ai-dialog" @opened="onOpened">
     <div class="ai-content">
-      <div class="ai-result" ref="resultRef">
-        <div v-if="loading && !result" class="ai-loading">
+      <div class="ai-result" ref="resultRef" :aria-busy="loading">
+        <div v-if="loading && !result" class="ai-loading" role="status">
           <Icon class="loading-icon" icon="svg-spinners:ring-resize" width="18" height="18" />
           <span>{{ $t('aiGenerating') }}</span>
         </div>
-        <div v-else-if="result" class="ai-text">{{ result }}</div>
+        <div v-else-if="result" class="ai-text" v-html="previewHtml"></div>
         <div v-else-if="!error" class="ai-placeholder">
           <span>{{ $t('aiReady') }}</span>
         </div>
@@ -25,7 +25,7 @@
           <el-button v-if="result || error" :disabled="loading" @click="startChat">{{ $t('aiRegenerate') }}</el-button>
         </div>
         <div class="ai-footer-right">
-          <el-button v-if="complete && showInsert" type="primary" @click="handleInsert">{{ $t('aiInsertEditor') }}</el-button>
+          <el-button v-if="complete && showInsert" type="primary" @click="handleInsert">{{ $t(props.action === 'polish' ? 'aiReplaceBody' : 'aiInsertEditor') }}</el-button>
           <el-button v-if="props.action === 'generate' && !loading && !result && !error" type="primary" :disabled="!userPrompt.trim()" @click="startChat">{{ $t('aiGenerate') }}</el-button>
           <el-button @click="handleClose">{{ $t('cancel') }}</el-button>
         </div>
@@ -39,6 +39,8 @@ import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Icon } from '@iconify/vue'
 import { aiChat } from '@/request/ai.js'
+import { aiMarkdownToHtml } from '@/utils/ai-markdown.js'
+import { emailTextFromHtml } from '@/utils/email-html.js'
 import { useI18n } from 'vue-i18n'
 
 const props = defineProps({
@@ -63,7 +65,8 @@ const visible = computed({
 const result = ref('')
 const error = ref('')
 const loading = ref(false)
-const complete = computed(() => !loading.value && !error.value && Boolean(result.value.trim()))
+const previewHtml = computed(() => aiMarkdownToHtml(result.value))
+const complete = computed(() => !loading.value && !error.value && Boolean(previewHtml.value))
 const resultRef = ref(null)
 const userPrompt = ref('')
 let abortController = null
@@ -96,7 +99,7 @@ watch(() => props.modelValue, (val) => {
 onBeforeUnmount(() => abortController?.abort())
 
 function onOpened() {
-  if (props.action && props.action !== 'generate') {
+  if (visible.value && props.action && props.action !== 'generate') {
     startChat()
   }
 }
@@ -148,8 +151,22 @@ function handleInsert() {
 }
 
 async function copyResult() {
+  const html = previewHtml.value
+  const plain = emailTextFromHtml(html)
+  const clipboard = navigator.clipboard
   try {
-    await navigator.clipboard.writeText(result.value)
+    if (clipboard?.write && typeof ClipboardItem === 'function') {
+      try {
+        await clipboard.write([new ClipboardItem({
+          'text/html': new Blob([html], { type: 'text/html' }),
+          'text/plain': new Blob([plain], { type: 'text/plain' }),
+        })])
+      } catch {
+        await clipboard.writeText(plain)
+      }
+    } else {
+      await clipboard.writeText(plain)
+    }
     ElMessage({ message: t('aiCopySuccess'), type: 'success', plain: true })
   } catch {
     ElMessage({ message: t('aiCopyFail'), type: 'error', plain: true })
@@ -172,8 +189,8 @@ function handleClose() {
 }
 
 .ai-result {
-  max-height: 400px;
-  overflow-y: auto;
+  max-height: min(400px, 50dvh);
+  overflow: auto;
   padding: 12px;
   background: var(--el-fill-color-light);
   border-radius: 8px;
@@ -201,8 +218,45 @@ function handleClose() {
   font-size: 14px;
   line-height: 1.8;
   color: var(--el-text-color-primary);
-  white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+
+  :deep(p), :deep(ul), :deep(ol), :deep(blockquote), :deep(pre) {
+    margin: 0 0 0.75em;
+  }
+
+  :deep(ul), :deep(ol) {
+    padding-inline-start: 1.5em;
+  }
+
+  :deep(ul) {
+    list-style-type: disc;
+  }
+
+  :deep(ol) {
+    list-style-type: decimal;
+  }
+
+  :deep(h1), :deep(h2), :deep(h3), :deep(h4), :deep(h5), :deep(h6) {
+    margin: 0 0 0.5em;
+    line-height: 1.4;
+  }
+
+  :deep(blockquote) {
+    border-inline-start: 2px solid var(--el-border-color);
+    padding-inline-start: 0.8em;
+  }
+
+  :deep(pre) {
+    overflow-x: auto;
+    padding: 0.6em;
+    border-radius: 4px;
+    background: var(--el-fill-color);
+  }
+
+  :deep(a) {
+    color: var(--el-color-primary);
+    text-decoration: underline;
+  }
 }
 
 .ai-error {
@@ -224,6 +278,8 @@ function handleClose() {
 
 .ai-footer {
   display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   justify-content: space-between;
   align-items: center;
   width: 100%;
@@ -231,7 +287,16 @@ function handleClose() {
   .ai-footer-left,
   .ai-footer-right {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
+  }
+
+  .ai-footer-right {
+    margin-inline-start: auto;
+  }
+
+  :deep(.el-button + .el-button) {
+    margin-inline-start: 0;
   }
 }
 </style>

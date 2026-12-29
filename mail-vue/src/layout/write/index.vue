@@ -114,9 +114,9 @@
           </div>
           <el-popover v-perm="'ai:use'" teleported placement="bottom" trigger="click" :width="120" v-model:visible="writeAiPopoverVisible">
             <template #reference>
-              <div class="att-add">
-                <Icon icon="fluent:brain-sparkle-24-regular" width="24" height="24"/>
-              </div>
+              <button type="button" class="att-add ai-menu-button" :aria-label="t('aiActions')">
+                <Icon icon="fluent:brain-sparkle-24-regular" width="24" height="24" aria-hidden="true"/>
+              </button>
             </template>
             <div class="ai-action-list">
               <div class="ai-action-item" @click="triggerWriteAiAction('polish')">{{ $t('aiPolish') }}</div>
@@ -206,6 +206,7 @@ import dayjs from "dayjs";
 import {useI18n} from "vue-i18n";
 import router from "@/router/index.js";
 import {ElMessageBox} from "element-plus";
+import { aiMarkdownToHtml } from '@/utils/ai-markdown.js';
 import { emailTextFromHtml, emailTextToHtml, sanitizeEmailHtml } from '@/utils/email-html.js';
 
 const {t} = useI18n()
@@ -471,19 +472,55 @@ function triggerWriteAiAction(action) {
   handleWriteAiAction(action)
 }
 
-function splitQuote(content) {
+function takeSignature(block) {
+  if (!block.textContent.includes('--')) return
+  const line = document.createRange()
+  line.selectNodeContents(block)
+  for (const lineBreak of [...block.querySelectorAll('br'), null]) {
+    if (lineBreak) line.setEndBefore(lineBreak)
+    else line.setEnd(block, block.childNodes.length)
+    // TinyMCE serializes a trailing space in the standard separator as NBSP.
+    if (/^--[ \t\u00a0]+$/.test(line.toString())) {
+      if (line.startContainer === block && line.startOffset === 0) return block
+      line.setEnd(block, block.childNodes.length)
+      const signature = block.cloneNode(false)
+      signature.append(line.extractContents())
+      return signature
+    }
+    if (lineBreak) line.setStartAfter(lineBreak)
+  }
+}
+
+function splitDraft(content) {
   const template = document.createElement('template')
+  const tail = document.createElement('template')
   template.innerHTML = content
-  const quote = [...template.content.querySelectorAll('[data-mail-quote]')]
-  const original = quote.map(node => node.outerHTML).join('')
-  quote.forEach(node => node.remove())
-  return { draft: template.innerHTML, original }
+  let keepTail = false
+  for (const node of [...template.content.childNodes]) {
+    const isElement = node.nodeType === Node.ELEMENT_NODE
+    if (keepTail || (isElement && node.hasAttribute('data-mail-quote'))) {
+      tail.content.append(node)
+      continue
+    }
+    if (!isElement) continue
+
+    const nestedQuotes = [...node.querySelectorAll('[data-mail-quote]')]
+      .filter(quote => !quote.parentElement?.closest('[data-mail-quote]'))
+    for (const quote of nestedQuotes) quote.remove()
+
+    const signature = node.matches('div, p') ? takeSignature(node) : null
+    if (signature) {
+      tail.content.append(signature)
+      keepTail = true
+    }
+    tail.content.append(...nestedQuotes)
+  }
+  return { body: template.innerHTML, tail: tail.innerHTML }
 }
 
 function handleWriteAiAction(command) {
   aiAction.value = command
-  const { draft } = splitQuote(safeGetContent())
-  aiContent.value = command === 'polish' ? emailTextFromHtml(draft) : ''
+  aiContent.value = command === 'polish' ? emailTextFromHtml(splitDraft(safeGetContent()).body) : ''
   aiMetadata.value = {
     from: `${form.name} <${form.sendEmail}>`,
     to: form.receiveEmail.join(', ')
@@ -491,15 +528,15 @@ function handleWriteAiAction(command) {
   aiDialogVisible.value = true
 }
 
-function handleAiInsertToEditor(text) {
+function handleAiInsertToEditor(markdown) {
   if (!show.value) return
-  const html = emailTextToHtml(text)
+  const html = aiMarkdownToHtml(markdown)
+  if (!html) return
+  const { body, tail } = splitDraft(safeGetContent())
   if (aiAction.value === 'polish') {
-    const { original } = splitQuote(safeGetContent())
-    setDraftContent(`<div>${html}</div>${original}`)
-  } else if (!editor.value?.insertContent?.(html)) {
-    const { draft, original } = splitQuote(safeGetContent())
-    setDraftContent(`${draft}<div>${html}</div>${original}`)
+    setDraftContent(html + tail)
+  } else if (tail || !editor.value?.insertContent?.(html)) {
+    setDraftContent(body + html + tail)
   }
 }
 
@@ -715,7 +752,7 @@ function openForward(message, generated) {
   const original = `<blockquote class="mceNonEditable" data-mail-quote="body">${originalBody(message)}</blockquote>`
   setDraftContent(original)
   updateBackReply()
-  if (generated) setDraftContent(`<div>${emailTextToHtml(generated)}</div>${original}`)
+  if (generated) setDraftContent(aiMarkdownToHtml(generated) + original)
   open()
 }
 
@@ -734,7 +771,7 @@ function openReply(message, generated) {
     </blockquote>`
   setDraftContent(`<div></div>${original}`)
   updateBackReply()
-  if (generated) setDraftContent(`<div>${emailTextToHtml(generated)}</div>${original}`)
+  if (generated) setDraftContent(aiMarkdownToHtml(generated) + original)
   open()
 }
 
@@ -1004,6 +1041,15 @@ function close() {
 
         .att-add {
           cursor: pointer;
+        }
+
+        .ai-menu-button {
+          display: inline-flex;
+          align-items: center;
+          background: transparent;
+          border: 0;
+          color: inherit;
+          padding: 0;
         }
 
         .att-clear {
