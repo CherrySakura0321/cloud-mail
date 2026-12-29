@@ -8,9 +8,9 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
     node.setAttribute('rel', [...rel].join(' '))
 })
 
-export function sanitizeEmailHtml(html) {
-    if (!html) return html
-    return DOMPurify.sanitize(html, {
+export function sanitizeEmailHtml(html, { returnDom = false } = {}) {
+    return DOMPurify.sanitize(html || '', {
+        RETURN_DOM: returnDom,
         WHOLE_DOCUMENT: true,
         ADD_ATTR: ['target'],
     })

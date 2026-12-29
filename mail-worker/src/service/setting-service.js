@@ -11,28 +11,53 @@ import verifyRecordService from './verify-record-service';
 import userContext from '../security/user-context';
 import domainUtils, { normalizeDomainList } from '../utils/domain-uitls';
 import { aiEndpoint } from './ai-service';
+import userService from './user-service';
 import { dbInit } from '../init/init';
 
 const settingService = {
 
 	async refresh(c) {
-		const row = await orm(c).select().from(setting).get();
-		row.resendTokens = JSON.parse(row.resendTokens);
-		row.r2Domain = '';
-		row.version = constant.SETTING_VERSION;
-		await c.env.kv.put(KvConst.SETTING, JSON.stringify(row));
-		return this.load(c, row);
+		const [settingRow, cached] = await Promise.all([
+			orm(c).select().from(setting).get(),
+			c.env.kv.get(KvConst.SETTING, { type: 'json' })
+		]);
+		settingRow.resendTokens = JSON.parse(settingRow.resendTokens);
+		settingRow.r2Domain = '';
+		settingRow.version = constant.SETTING_VERSION;
+		settingRow.admin = cached?.admin;
+		await this.syncAdmin(c, settingRow);
+		await c.env.kv.put(KvConst.SETTING, JSON.stringify(settingRow));
+		return this.load(c, settingRow);
 	},
 
 	async query(c) {
 		const current = c.get?.('setting');
-		if (current?.version === constant.SETTING_VERSION) return current;
-		const cached = await c.env.kv.get(KvConst.SETTING, { type: 'json' });
-		if (cached?.version !== constant.SETTING_VERSION) {
+		if (current?.version === constant.SETTING_VERSION && this.adminCacheMatches(c.env, current)) {
+			return current;
+		}
+
+		const setting = await c.env.kv.get(KvConst.SETTING, { type: 'json' });
+
+		if (setting?.version !== constant.SETTING_VERSION) {
 			await dbInit.init(c);
 			return this.refresh(c);
 		}
-		return this.load(c, cached);
+
+		if (await this.syncAdmin(c, setting)) {
+			await c.env.kv.put(KvConst.SETTING, JSON.stringify(setting));
+		}
+
+		return this.load(c, setting);
+	},
+
+	async syncAdmin(c, setting) {
+		if (this.adminCacheMatches(c.env, setting)) return false;
+		setting.admin = c.env.admin && c.env.password ? await userService.initAdmin(c) : undefined;
+		return true;
+	},
+
+	adminCacheMatches(env, cached) {
+		return cached?.admin === (env.admin && env.password ? env.admin : undefined);
 	},
 
 	load(c, row) {
@@ -211,6 +236,7 @@ const settingService = {
 			manyEmail: settingRow.manyEmail,
 			addEmail: settingRow.addEmail,
 			autoRefresh: settingRow.autoRefresh,
+			trashCleanDays: settingRow.trashCleanDays,
 			addEmailVerify: settingRow.addEmailVerify,
 			registerVerify: settingRow.registerVerify,
 			loginVerify: settingRow.loginVerify,

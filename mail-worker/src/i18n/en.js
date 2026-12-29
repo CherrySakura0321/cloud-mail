@@ -1,4 +1,5 @@
 const en = {
+	autoInitNotice: 'The project initializes automatically. No manual action is required.',
 
 	invalidTrashCleanDays: 'Trash retention must be a whole number from 0 to 3650 days.',
 	folderInvalid: 'Refresh the messages and folders and try again',
@@ -27,6 +28,7 @@ const en = {
 	senderAccountNotExist: 'Sender email does not exist',
 	noSendProvider: 'Email sending service is not configured',
 	sendEmailNotCurUser: 'Sender email does not belong to current user',
+	mailNotFound: 'Message not found or deleted',
 	notExistEmailReply: 'Mail does not exist and cannot be replied to',
 	imageAttLimit: 'The maximum number of image attachments is 10',
 	attLimit: 'The maximum number of attachments is 10.',
@@ -76,9 +78,6 @@ const en = {
 	noDomainPermReg: "No permission to register this domain email",
 	noDomainPermRegKey: "Registration code not valid for this domain",
 	noDomainPermSend: "No permission to send from this domain email",
-	publicTokenFail: 'Token validation failed',
-	notAdmin: 'The entered email is not an administrator email',
-	emailExistDatabase: 'Email already exists in the database',
 	notConfigOss: 'Object storage not configured',
 	aiNotConfigured: 'AI service not configured. Please configure AI API in System Settings or enable Workers AI',
 	invalidAiAction: 'Invalid AI action type',

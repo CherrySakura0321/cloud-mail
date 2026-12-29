@@ -5,7 +5,7 @@ export function allEmailDetail(emailId) {
 }
 
 export function allEmailList(params) {
-    return http.get('/allEmail/list', {params: {...params}})
+    return http.get('/allEmail/list', {params: {...params, count: params.emailId ? 0 : undefined}})
 }
 
 export function allEmailDelete(emailIds) {

@@ -87,9 +87,9 @@ export function fixture(test) {
 	return {
 		env, sqlite, request,
 		async init() {
-			const response = await request('/init/' + env.jwt_secret);
-			assert.equal(response.status, 200);
-			assert.equal(await response.text(), 'success');
+			await env.kv.delete(kvConst.SETTING);
+			const response = await request('/setting/websiteConfig');
+			assert.equal(response.code, 200, response.message);
 		},
 		async session(userId, email) {
 			const token = 'fixture-session-' + userId;

@@ -37,7 +37,7 @@ function jumpContent(email) {
 }
 
 function getEmailList(emailId, size) {
-  return starList(emailId, size, 0, search.searchParams)
+  return starList(emailId, size, search.searchParams)
 }
 
 function cancelStar(email) {

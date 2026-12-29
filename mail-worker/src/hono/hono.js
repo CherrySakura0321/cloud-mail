@@ -12,7 +12,6 @@ app.onError((err, c) => {
 	if (err instanceof BizError) return c.json(result.fail(err.message, err.code));
 
 	console.error('Request failed', { ...errorDetails(err), method: c.req.method, route: c.req.routePath });
-	if (c.req.path.startsWith('/init/')) return c.text('Database initialization failed', 500);
 
 	if (/^Cannot read properties of undefined \(reading '(get|put)'\)$/.test(err.message)) {
 		return c.json(result.fail('KV数据库未绑定<br/>KV database not bound',502));

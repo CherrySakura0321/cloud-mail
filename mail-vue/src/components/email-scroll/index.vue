@@ -4,7 +4,7 @@
       <el-checkbox
           v-model="checkAll"
           :indeterminate="isIndeterminate"
-          :disabled="!emailList.length || loading"
+          :disabled="!visibleEmails.length || loading"
           @change="handleCheckAllChange"
       >
       </el-checkbox>
@@ -41,7 +41,10 @@
       </div>
 
       <div class="header-right">
-        <span class="email-count" v-if="total">{{ $t('emailCount', {total: total}) }}</span>
+        <span v-if="isTrash && !firstLoad && settingStore.settings.trashCleanDays > 0" class="trash-cleanup-hint" :class="{ 'has-selection': checkedEmailCount }">
+          {{ t('trashCleanupHint', { days: settingStore.settings.trashCleanDays }) }}
+        </span>
+        <span class="email-count" v-if="visibleTotal">{{ $t('emailCount', {total: visibleTotal}) }}</span>
         <Icon v-if="showAccountIcon" class="more-icon icon" width="16" height="16" icon="akar-icons:dot-grid-fill"
               @click="changeAccountShow"/>
       </div>
@@ -54,12 +57,15 @@
                         :options="{ itemHeight: itemHeight, overscan: 15 }"
                         class="virtual"
                         style="height: 100%"
-                        v-if="!loading && emailList.length > 0"
+                        v-if="!loading && visibleEmails.length > 0"
                         :key="keyCount"
         >
           <template #default="{ data: item, index }" >
             <div :class="['email-row', props.type, { 'right-checked': item.rightChecked }]"
                  :data-checked="item.checked"
+                 @pointerenter="schedulePrefetch($event, item.emailId)"
+                 @pointerleave="cancelPrefetch"
+                 @pointerdown="cancelPrefetch"
                  @click="jumpDetails(item)"
                  v-if="!item.expand"
                  :key="item.emailId"
@@ -76,7 +82,7 @@
               <div v-if="!showStar"></div>
               <div class="title" :class="accountShow ? 'title-column' : 'title-column'">
 
-                <div class="email-sender" :style=" (showStatus ? 'gap: 10px;' : '') + ((item.unread === EmailUnreadEnum.UNREAD && showUnread)  ? 'font-weight: bold' : '')">
+                <div class="email-sender" :style=" (showStatus ? 'gap: 10px;' : '') + ((readState(item) === EmailUnreadEnum.UNREAD && showUnread)  ? 'font-weight: bold' : '')">
                   <div class="email-status" v-if="showStatus">
                     <el-tooltip v-if="item.statusIcon" effect="dark" :content="item.statusIcon.content">
                       <Icon :icon="item.statusIcon.icon" :style="`color: ${item.statusIcon.color}`" width="20" height="20"/>
@@ -90,7 +96,7 @@
                   <div v-else></div>
                   <span class="name">
                     <span>
-                      <div class="unread" v-if="isMobile && (item.unread === EmailUnreadEnum.UNREAD && showUnread) "/>
+                      <div class="unread" v-if="isMobile && (readState(item) === EmailUnreadEnum.UNREAD && showUnread) "/>
                       <slot name="name" :email="item"><span v-html="item.nameHtml"></span></slot>
                     </span>
                     <span>
@@ -101,8 +107,8 @@
                 </div>
                 <div>
                   <div class="email-text">
-                    <span class="email-subject" :style="(item.unread === EmailUnreadEnum.UNREAD && showUnread)  ? 'font-weight: bold' : ''">
-                      <div class="unread" v-if="!isMobile && (item.unread === EmailUnreadEnum.UNREAD && showUnread) "/>
+                    <span class="email-subject" :style="(readState(item) === EmailUnreadEnum.UNREAD && showUnread)  ? 'font-weight: bold' : ''">
+                      <div class="unread" v-if="!isMobile && (readState(item) === EmailUnreadEnum.UNREAD && showUnread) "/>
                       <span v-if="item.code" class="code-tag" @click.stop="copyCode(item.code)">[{{ t('codeLabel') }}{{ item.code }}]</span>
                       <span class="subject-text">
                         <slot name="subject" :email="item" >
@@ -129,7 +135,7 @@
                 </div>
               </div>
               <div class="email-right" :style="showUserInfo ? 'align-self: start;':''">
-                <span class="email-time" :style="(item.unread === EmailUnreadEnum.UNREAD && showUnread) ? 'font-weight: bold' : ''">{{ item.formatCreateTime }}</span>
+                <span class="email-time" :style="(readState(item) === EmailUnreadEnum.UNREAD && showUnread) ? 'font-weight: bold' : ''">{{ item.formatCreateTime }}</span>
               </div>
             </div>
             <skeletonBlock v-else-if="item.expand === 'loading'"
@@ -158,7 +164,7 @@
                        :showStatus="showStatus"
                        :showUserInfo="showUserInfo"
                        :type="type"/>
-      <div class="empty" v-if="noLoading && emailList.length === 0 && !loading">
+      <div class="empty" v-if="noLoading && visibleEmails.length === 0 && !loading">
         <el-empty :image-size="isMobile ? 120 : null" :description="$t('noMessagesFound')"/>
       </div>
     </div>
@@ -312,8 +318,10 @@ import {Icon} from "@iconify/vue";
 import skeletonBlock from "@/components/email-scroll/skeleton/index.vue"
 import {computed, onActivated, onDeactivated, reactive, ref, watch, nextTick, onMounted, onUnmounted } from "vue";
 import {useEmailStore} from "@/store/email.js";
+import {useAccountStore} from '@/store/account.js';
 import {useUiStore} from "@/store/ui.js";
 import {useSettingStore} from "@/store/setting.js";
+import {recipientNames} from '@/utils/mail-recipients.js'
 import {sleep} from "@/utils/time-utils.js"
 import {fromNow} from "@/utils/day.js";
 import {useI18n} from "vue-i18n";
@@ -327,12 +335,14 @@ import { createTag } from '@/utils/mail-group.js';
 import {ElMessage, ElMessageBox} from "element-plus";
 import ActionTip from '@/components/email-scroll/action-tip.vue';
 import { useMailActions } from '@/composables/useMailActions.js';
+import { useMailDetail } from '@/composables/useMailDetail.js';
 import { hasPerm } from '@/perm/perm.js';
 import { trimMailSearch } from '@/utils/mail-search.js';
 
 const props = defineProps({
   getEmailList: Function,
   grouped: Boolean,
+  folderId: [Number, String],
   emailDelete: Function,
   emailRead: Function,
   starAdd: Function,
@@ -392,7 +402,8 @@ const {t} = useI18n()
 const settingStore = useSettingStore()
 const uiStore = useUiStore();
 const emailStore = useEmailStore();
-const { changeMail, restoreMail, moveMessages: moveToFolder } = useMailActions();
+const { changeMail, restoreMail, moveMessages: moveToFolder, readState, setReadState: changeReadState } = useMailActions();
+const readDetail = useMailDetail();
 const isTrash = computed(() => props.type === 'trash')
 const canOrganize = computed(() => ['email', 'send', 'star'].includes(props.type))
 const canDelete = computed(() => props.type === 'all-email' ? hasPerm('all-email:delete')
@@ -404,9 +415,28 @@ const loading = ref(false);
 const followLoading = ref(false);
 const noLoading = ref(false);
 const emailList = reactive([])
-const selectedReceived = computed(() => emailList.filter(row => row.checked && row.type === 0).map(row => row.emailId))
+
+function removesFromList(action) {
+  if (props.type === 'draft') return false
+  if (action === 'physics') return true
+  if (isTrash.value) return action === 'trashDelete' || action === 'restore'
+  return props.type !== 'all-email' && action === 'move'
+}
+
+const visibleEmails = computed(() => {
+  if (props.type === 'draft' || (!emailStore.pendingRemovals.size && !emailStore.pendingMoves.size)) return emailList
+  const folderId = props.grouped ? props.folderId : 0
+  return emailList.filter(item => {
+    if (removesFromList(emailStore.pendingRemovals.get(item.emailId))) return false
+    const destination = emailStore.pendingMoves.get(item.emailId)
+    return destination === undefined || folderId == null || !['email', 'send'].includes(props.type)
+        || Number(destination) === Number(folderId)
+  })
+})
+const selectedReceived = computed(() => visibleEmails.value.filter(row => row.checked && row.type === 0).map(row => row.emailId))
 const expandList = reactive([])
 const total = ref(0);
+const visibleTotal = computed(() => Math.max(0, total.value - (emailList.length - visibleEmails.value.length)))
 const checkAll = ref(false);
 const isIndeterminate = ref(false);
 const scroll = ref(null)
@@ -420,6 +450,7 @@ let reqLock = false
 let requestVersion = 0
 let queuedRefresh = false
 let disposed = false
+const changesDuringQuery = new Map()
 let isMobile = ref(innerWidth < 1367)
 let skeletonRows = 0
 const timePaddingRight = ref('');
@@ -512,7 +543,7 @@ const { arrivedState } = useScroll(scrollbarRef, {
 
 
 const list = computed(() => {
-  return [...emailList, ...expandList]
+  return [...visibleEmails.value, ...expandList]
 })
 
 const itemHeight = computed(() => {
@@ -523,7 +554,7 @@ const itemHeight = computed(() => {
     }
 })
 
-watch(emailList, () => {
+watch(() => visibleEmails.value.length, () => {
   updateHasScrollbar();
 })
 
@@ -569,13 +600,8 @@ watch(() => arrivedState.bottom, (isBottom) => {
 });
 
 watch(
-    () => emailList.map(item => item.checked),
-    () => {
-      checkedEmailCount.value = emailList.length
-      if (emailList.length > 0) {
-        updateCheckStatus();
-      }
-    },
+    () => visibleEmails.value.map(item => item.checked),
+    updateCheckStatus,
     {deep: true}
 );
 
@@ -587,6 +613,15 @@ function invalidateList() {
 
 watch(() => emailStore.mailChange, change => {
   if (!change || props.type === 'draft') return
+  if (change.action === 'read' || change.action === 'moveToFolder') {
+    const patch = change.action === 'read' ? { unread: change.unread } : { folderId: change.folderId || null }
+    const ids = new Set(change.ids)
+    for (const item of emailList) if (ids.has(item.emailId)) Object.assign(item, patch)
+    if (reqLock) for (const id of ids) changesDuringQuery.set(id, { ...changesDuringQuery.get(id), ...patch })
+  }
+  if (reqLock && removesFromList(change.action)) {
+    for (const id of change.ids) changesDuringQuery.set(id, { removed: true })
+  }
   if (change.action === 'move') {
     if (isTrash.value || props.type === 'all-email') invalidateList()
     else deleteEmail(change.ids)
@@ -599,7 +634,7 @@ watch(() => emailStore.mailChange, change => {
   } else if (change.action === 'moveToFolder' && (props.type === 'email' || props.type === 'send')) {
     invalidateList()
   }
-})
+}, { flush: 'sync' })
 
 watch(() => emailStore.organizationRevision, () => {
   if (props.grouped) invalidateList()
@@ -628,10 +663,8 @@ useEventListener(window, 'wheel', () => {
 })
 
 async function openWriter(method, message) {
-  try {
-    const full = await emailStore.loadDetail(message.emailId, props.type === 'all-email')
-    if (full && !disposed) callWriter(uiStore, method, full)
-  } catch {}
+  const full = await readDetail(message.emailId, props.type === 'all-email')
+  if (full && active && !disposed) callWriter(uiStore, method, full)
 }
 
 function openReply(email) {
@@ -786,26 +819,18 @@ function changeAccountShow() {
   uiStore.accountShow = !uiStore.accountShow;
 }
 
-let markingRead = false
 async function setReadState(ids, unread) {
-  if (markingRead || !ids.length || !props.emailRead) return
-  markingRead = true
-  try {
-    await props.emailRead(ids, unread)
-    for (const id of ids) emailStore.markListRead(id, unread)
+  if (props.emailRead && await changeReadState(ids, unread, props.emailRead)) {
     const marked = new Set(ids)
     for (const row of emailList) {
       if (!marked.has(row.emailId)) continue
-      row.unread = unread
       row.checked = false
     }
-  } catch {} finally {
-    markingRead = false
   }
 }
 
 function toggleRead(email) {
-  const unread = email.unread === EmailUnreadEnum.UNREAD ? EmailUnreadEnum.READ : EmailUnreadEnum.UNREAD
+  const unread = readState(email) === EmailUnreadEnum.UNREAD ? EmailUnreadEnum.READ : EmailUnreadEnum.UNREAD
   void setReadState([email.emailId], unread)
 }
 
@@ -926,7 +951,7 @@ function addItem(email) {
 function handleCheckAllChange(val) {
   if (val) {
     let count = 0;
-    emailList.forEach(item => {
+    visibleEmails.value.forEach(item => {
       if (count < MAX_SELECT_COUNT) {
         item.checked = true;
         count++;
@@ -935,25 +960,25 @@ function handleCheckAllChange(val) {
       }
     });
   } else {
-    emailList.forEach(item => item.checked = false);
+    visibleEmails.value.forEach(item => item.checked = false);
   }
   isIndeterminate.value = false;
 }
 
 // 获取选中的邮件列表id
 function getSelectedMailsIds() {
-  return emailList.filter(item => item.checked).map(item => item.emailId);
+  return visibleEmails.value.filter(item => item.checked).map(item => item.emailId);
 }
 
 function getSelectedDraftsIds() {
-  return emailList.filter(item => item.checked).map(item => item.draftId);
+  return visibleEmails.value.filter(item => item.checked).map(item => item.draftId);
 }
 
 function updateCheckStatus() {
-  const checkedCount = emailList.filter(item => item.checked).length;
+  const checkedCount = visibleEmails.value.filter(item => item.checked).length;
   checkedEmailCount.value = checkedCount;
   const atMax = checkedCount >= MAX_SELECT_COUNT;
-  checkAll.value = emailList.length > 0 && (checkedCount === emailList.length || atMax);
+  checkAll.value = visibleEmails.value.length > 0 && (checkedCount === visibleEmails.value.length || atMax);
   isIndeterminate.value = checkedCount > 0 && !checkAll.value;
 }
 
@@ -964,7 +989,28 @@ function toggleRowChecked(email) {
   email.checked = !email.checked
 }
 
+let hoverTimer
+function cancelPrefetch() {
+  clearTimeout(hoverTimer)
+}
+
+function schedulePrefetch(event, id) {
+  cancelPrefetch()
+  if (event.pointerType !== 'mouse' || !id || props.type === 'draft') return
+  const row = event.currentTarget
+  const admin = props.type === 'all-email'
+  hoverTimer = setTimeout(() => {
+    if (!row.isConnected || !row.matches(':hover') || checkedEmailCount.value || dropdownShow.value) return
+    if (!emailStore.cachedDetail(id, admin)) emailStore.loadDetail(id, admin, undefined, true).catch(() => {})
+  }, 120)
+}
+
+watch(() => useAccountStore().currentAccountId, cancelPrefetch, {flush: 'sync'})
+onDeactivated(cancelPrefetch)
+onUnmounted(cancelPrefetch)
+
 function jumpDetails(email) {
+  cancelPrefetch()
 
   if (dropdownShow.value) {
     dropdownRef.value.handleClose();
@@ -1034,8 +1080,9 @@ function getEmailList(refresh = false) {
     if (disposed || requestVersion !== version) return false
     firstLoad.value = false
 
-    let list = data.list.map(item => ({
+    let list = data.list.filter(item => !changesDuringQuery.get(item.emailId)?.removed).map(item => ({
       ...item,
+      ...changesDuringQuery.get(item.emailId),
       checked: false
     }));
 
@@ -1044,7 +1091,10 @@ function getEmailList(refresh = false) {
       emailList.length = 0
     }
 
-    latestEmail.value = data.latestEmail
+    if (!emailId) {
+      latestEmail.value = data.latestEmail
+      total.value = data.total
+    }
 
     handleList(list);
     emailList.push(...list);
@@ -1053,12 +1103,12 @@ function getEmailList(refresh = false) {
     noLoading.value = data.list.length < queryParam.size;
     followLoading.value = data.list.length >= queryParam.size;
 
-    total.value = data.total;
     return true;
   }).catch(() => {
     if (requestVersion === version) followLoading.value = false
     return false
   }).finally(() => {
+    changesDuringQuery.clear()
     loading.value = false
     reqLock = false
     if (queuedRefresh && !disposed) {
@@ -1080,7 +1130,6 @@ function handleList(list) {
       8: { icon: 'bi:send-x-fill',         color: '#F56C6C', content: t('bounced') },
       4: { icon: 'bi:send-exclamation-fill', color: '#FBBD08', content: t('complained') },
       5: { icon: 'bi:send-arrow-up-fill',  color: '#FBBD08', content: t('delayed') },
-      6: { icon: 'mdi:email-lock', color: '#909399', content: t('saving') },
       7: { icon: 'ic:round-mark-email-read', color: '#FBBD08', content: t('noRecipient') },
     };
 
@@ -1097,7 +1146,9 @@ const highlightField = computed(() => props.searchParams.type)
 function applyHighlight(email) {
   const field = highlightField.value
   const draft = props.type === 'draft'
-  if (field === 'senderAddress') {
+  if (props.type === 'send' && field !== 'recipientAddress') {
+    email.nameHtml = renderHighlight(recipientNames(email), 'recipientName')
+  } else if (field === 'senderAddress') {
     email.nameHtml = renderHighlight(email.sendEmail, 'senderAddress')
   } else if (draft && field !== 'sender') {
     email.nameHtml = renderHighlight(email.receiveEmail?.join(','), 'recipientAddress')
@@ -1107,7 +1158,7 @@ function applyHighlight(email) {
     email.nameHtml = renderHighlight(email.name, 'sender')
   }
   email.subjectHtml = renderHighlight(email.subject, 'subject')
-  email.listHtml = renderHighlight(email.listText || email.text, 'content')
+  email.listHtml = renderHighlight(draft ? email.text : (email.summary ?? email.listText ?? email.text), 'content')
   email.userEmailHtml = renderHighlight(email.userEmail, 'user')
   email.accountEmailHtml = renderHighlight(email.type === 0 ? email.toEmail : email.sendEmail, 'account')
 }
@@ -1569,6 +1620,24 @@ function renderHighlight(value, field) {
     align-items: start;
     height: 100%;
     color: var(--el-text-color-primary);;
+
+    .trash-cleanup-hint {
+      margin-top: 6px;
+
+      @media (width < 390px) {
+        &.has-selection {
+          display: none;
+        }
+      }
+
+      &:has(+ .email-count) {
+        margin-right: 15px;
+
+        @media (min-width: 1367px) {
+          margin-right: 20px;
+        }
+      }
+    }
 
     .email-count {
       white-space: nowrap;

@@ -1,4 +1,3 @@
-import userService from '../service/user-service';
 import { seedAiPermissions, seedFolderPermissions } from './permissions';
 
 async function tableColumns(db, table) {
@@ -21,10 +20,10 @@ async function addColumns(db, table, definitions, afterAdd = []) {
 			return;
 		} catch (error) {
 			// A parallel initializer may have added columns after the PRAGMA read.
-			if (!/duplicate column name/i.test(error.message) ||
-				!(await tableColumns(db, table)).has(pending.find(([name]) => error.message.includes(`column name: ${name}`))?.[0])) {
-				throw error;
-			}
+			const message = error.cause?.message ?? error.message;
+			if (!/duplicate column name/i.test(message)) throw error;
+			const added = pending.find(([name]) => message.includes(`column name: ${name}`))?.[0];
+			if (!(await tableColumns(db, table)).has(added)) throw error;
 		}
 	}
 }
@@ -48,12 +47,7 @@ const dbInit = {
 	},
 
 	async prepare(c) {
-		await this.intDB(c);
-		await this.migrateSchema(c.env.db);
-		await userService.initAdmin(c);
-	},
-
-	async migrateSchema(db) {
+		const db = c.env.db;
 		const settings = await tableColumns(db, 'setting');
 		if (!settings.has('auto_refresh') && settings.has('auto_refresh_time')) {
 			try {
@@ -63,7 +57,13 @@ const dbInit = {
 				if (!columns.has('auto_refresh') || columns.has('auto_refresh_time')) throw error;
 			}
 		}
+		await this.intDB(c);
+		await this.migrateSchema(db);
+	},
+
+	async migrateSchema(db) {
 		await addColumns(db, 'setting', {
+			auto_refresh: 'INTEGER NOT NULL DEFAULT 2',
 			force_path_style: 'INTEGER NOT NULL DEFAULT 1',
 			custom_domain: "TEXT NOT NULL DEFAULT ''",
 			tg_msg_to: "TEXT NOT NULL DEFAULT 'show'",
@@ -118,7 +118,8 @@ const dbInit = {
 			sender_email: "TEXT NOT NULL DEFAULT ''",
 			folder_id: 'INTEGER NOT NULL DEFAULT 0',
 			trash_time: 'TEXT',
-			to_email: "TEXT NOT NULL DEFAULT ''"
+			to_email: "TEXT NOT NULL DEFAULT ''",
+			summary: 'TEXT DEFAULT NULL'
 		});
 
 		await db.batch([
@@ -161,7 +162,13 @@ const dbInit = {
 			db.prepare(`CREATE TABLE IF NOT EXISTS mail_send_daily (
 				day TEXT PRIMARY KEY,
 				total INTEGER NOT NULL DEFAULT 0
-			)`)
+			)`),
+			db.prepare(`CREATE TABLE IF NOT EXISTS cache (
+				key TEXT PRIMARY KEY NOT NULL,
+				value TEXT NOT NULL,
+				expire_time INTEGER
+			)`),
+			db.prepare('CREATE INDEX IF NOT EXISTS idx_cache_expire_time ON cache(expire_time)')
 		]);
 		await addColumns(db, 'folder', { icon: "TEXT NOT NULL DEFAULT ''" });
 
@@ -172,8 +179,8 @@ const dbInit = {
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_list_account ON email(user_id, account_id, type, is_del, email_id)'),
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_star_user_email ON star(user_id, email_id)'),
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_star_email_user ON star(email_id, user_id)'),
-			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_name_nocase ON email(name COLLATE NOCASE)'),
-			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_subject_nocase ON email(subject COLLATE NOCASE)'),
+			db.prepare('DROP INDEX IF EXISTS idx_email_name_nocase'),
+			db.prepare('DROP INDEX IF EXISTS idx_email_subject_nocase'),
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_to_email_nocase ON email(to_email COLLATE NOCASE)'),
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_send_email_nocase ON email(send_email COLLATE NOCASE)'),
 			db.prepare('CREATE INDEX IF NOT EXISTS idx_email_noone_id ON email(email_id) WHERE status = 7'),
@@ -230,7 +237,12 @@ const dbInit = {
 			db.prepare(`UPDATE email SET folder_id = 0 WHERE folder_id > 0
 				AND NOT EXISTS (SELECT 1 FROM folder WHERE folder_id = email.folder_id AND user_id = email.user_id)
 				AND NOT EXISTS (SELECT 1 FROM schema_migration WHERE name = 'mailbox-trash-v1')`),
-			db.prepare("INSERT OR IGNORE INTO schema_migration (name) VALUES ('mailbox-trash-v1')")
+			db.prepare("INSERT OR IGNORE INTO schema_migration (name) VALUES ('mailbox-trash-v1')"),
+			db.prepare(`UPDATE email SET status = CASE WHEN EXISTS (
+					SELECT 1 FROM account WHERE account.account_id = email.account_id AND account.user_id = email.user_id
+				) THEN 0 ELSE 7 END WHERE status = 6
+				AND NOT EXISTS (SELECT 1 FROM schema_migration WHERE name = 'complete-legacy-receive-v1')`),
+			db.prepare("INSERT OR IGNORE INTO schema_migration (name) VALUES ('complete-legacy-receive-v1')")
 		]);
 		await seedFolderPermissions(db);
 		await seedAiPermissions(db);
@@ -511,6 +523,6 @@ const dbInit = {
 				WHERE NOT EXISTS (SELECT 1 FROM role)
 			`)
 		]);
-	},
+	}
 };
 export { dbInit };

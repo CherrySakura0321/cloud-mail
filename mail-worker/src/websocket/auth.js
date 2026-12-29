@@ -1,7 +1,7 @@
 import { getAuthSession } from '../security/auth-session';
 import permService from '../service/perm-service';
 
-// 校验握手 token（query 或 Authorization），确认会话仍在 KV 中。
+// 校验握手 token（query 或 Authorization），确认会话仍然有效。
 export async function getWsUser(env, token) {
 	return getAuthSession({ env }, token);
 }

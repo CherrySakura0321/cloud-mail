@@ -190,6 +190,7 @@ import {h, nextTick, onMounted, onUnmounted, reactive, ref, toRaw, computed} fro
 import {Icon} from "@iconify/vue";
 import {useUserStore} from "@/store/user.js";
 import {emailSend} from "@/request/email.js";
+import {replyAddresses} from '@/utils/mail-recipients.js'
 import {isEmail} from "@/utils/verify-utils.js";
 import {useAccountStore} from "@/store/account.js";
 import {useEmailStore} from "@/store/email.js";
@@ -741,8 +742,13 @@ function focusChange() {
 }
 
 function originalBody(message) {
-  return formatImage(sanitizeEmailHtml(message.content))
-    || `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${emailTextToHtml(message.text)}</pre>`
+  if (message.content) {
+    const domain = toOssDomain(settingStore.settings.r2Domain)
+    const root = sanitizeEmailHtml(message.content.replace(/{{domain}}/g, domain + '/'), { returnDom: true })
+    const body = root.querySelector('body')?.innerHTML
+    if (body) return body
+  }
+  return `<pre style="font-family: inherit;word-break: break-word;white-space: pre-wrap;margin: 0">${emailTextToHtml(message.text)}</pre>`
 }
 
 function openForward(message, generated) {
@@ -759,7 +765,7 @@ function openForward(message, generated) {
 function openReply(message, generated) {
   resetForm()
   const subject = message.subject ?? ''
-  form.receiveEmail = [message.sendEmail].filter(Boolean)
+  form.receiveEmail = replyAddresses(message).filter(Boolean)
   form.subject = /^(?:re[:：]|回复[:：])/i.test(subject) ? subject : 'Re: ' + subject
   form.sendType = 'reply'
   form.emailId = message.emailId
@@ -780,12 +786,6 @@ function updateBackReply() {
   backReply.subject = form.subject
   backReply.receiveEmail = [...form.receiveEmail]
   backReply.sendType = form.sendType
-}
-
-function formatImage(content) {
-  content = content || '';
-  const domain = settingStore.settings.r2Domain;
-  return content.replace(/{{domain}}/g, toOssDomain(domain) + '/');
 }
 
 function open() {
@@ -849,10 +849,8 @@ function close() {
   if (backReply.sendType === 'reply' || backReply.sendType === 'forward') {
     let subjectFlag = form.subject === backReply.subject
     let contentFlag = form.content === backReply.content
-    let receiveFlag = form.receiveEmail.length === 1 && form.receiveEmail[0] === backReply.receiveEmail[0]
-    if (backReply.sendType === 'forward' && form.receiveEmail.length === 0) {
-      receiveFlag = true;
-    }
+    let receiveFlag = form.receiveEmail.length === backReply.receiveEmail.length &&
+        form.receiveEmail.every((address, index) => address === backReply.receiveEmail[index])
     if (subjectFlag && contentFlag && receiveFlag) {
       show.value = false
       resetForm()

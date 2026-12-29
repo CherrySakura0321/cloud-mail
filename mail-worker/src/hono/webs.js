@@ -1,9 +1,9 @@
 import app from './hono';
+import '../api/init-api';
 import '../security/security'
 
 import '../api/email-api';
 import '../api/folder-api';
-import '../api/init-api';
 import '../api/user-api';
 import '../api/login-api';
 import '../api/setting-api';
@@ -17,7 +17,6 @@ import '../api/role-api'
 import '../api/all-email-api'
 import '../api/analysis-api'
 import '../api/reg-key-api'
-import '../api/public-api'
 import '../api/telegram-api'
 import '../api/oauth-api'
 import '../api/ai-api'

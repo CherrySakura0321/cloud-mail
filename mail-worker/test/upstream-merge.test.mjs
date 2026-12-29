@@ -53,6 +53,8 @@ test('trash, read state, keyset paging, folder removal and restore share owner a
 	assert.equal(detail.folderId, folder.folderId);
 	assert.equal(detail.tagList[0].tagId, tag.tagId);
 	assert.equal(detail.isStar, 1);
+	assert.equal((await api('/email/message?emailId=1')).data.folderId, folder.folderId);
+	assert.equal((await api('/email/message?emailId=1', 'GET', undefined, other)).code, 404);
 	const trashUrl = '/email/list?folder=trash&size=1&full=0&text=Search&searchType=subject';
 	const page = (await api(trashUrl)).data;
 	assert.equal(page.total, 2);
@@ -60,6 +62,9 @@ test('trash, read state, keyset paging, folder removal and restore share owner a
 	const next = (await api(trashUrl + '&emailId=2&createTime=' + encodeURIComponent(page.list[0].createTime))).data;
 	assert.equal(next.total, 2);
 	assert.equal(next.list[0].emailId, 1);
+	const lightPage = (await api(trashUrl + '&emailId=2&count=0&createTime=' + encodeURIComponent(page.list[0].createTime))).data;
+	assert.equal(lightPage.total, undefined);
+	assert.equal(lightPage.list[0].emailId, 1);
 	await api('/email/read', 'PUT', { emailIds: [1, 4], unread: 1 });
 	assert.equal(state(1).unread, 1);
 	assert.equal(state(4).unread, 0);

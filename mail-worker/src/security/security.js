@@ -1,20 +1,18 @@
 import BizError from '../error/biz-error';
 import constant from '../const/constant';
-import KvConst from '../const/kv-const';
 import dayjs from 'dayjs';
 import userService from '../service/user-service';
 import settingService from '../service/setting-service';
-import permService from '../service/perm-service';
 import { t } from '../i18n/i18n'
 import app from '../hono/hono';
-import { getAuthSession } from './auth-session';
+import { getAuthSession, refreshAuthExpiration } from './auth-session';
 
 const publicPaths = new Set([
 	'/login',
 	'/register',
 	'/setting/websiteConfig',
 	'/webhooks',
-	'/public/genToken',
+	'/telegram',
 	'/test',
 ]);
 const publicGroups = ['/oss', '/telegram', '/oauth'];
@@ -38,7 +36,7 @@ const permissions = {
 	'user:set-status': ['/user/setStatus', '/user/restore'],
 	'user:set-type': ['/user/setType'],
 	'user:delete': ['/user/delete','/user/deleteAccount'],
-	'all-email:query': ['/allEmail/list', '/allEmail/latest', '/allEmail/detail'],
+	'all-email:query': ['/allEmail/list', '/allEmail/latest', '/allEmail/detail', '/allEmail/message'],
 	'all-email:delete': ['/allEmail/delete','/allEmail/batchDelete'],
 	'setting:query': ['/setting/query'],
 	'setting:set': ['/setting/set', '/setting/setBackground','/setting/deleteBackground','/setting/setBlacklist'],
@@ -57,32 +55,21 @@ const routePermissions = new Map(
 
 app.use('*', async (c, next) => {
 	const path = c.req.path;
-	if (path.startsWith('/init/')) return next();
 	await settingService.query(c);
 	if (publicPaths.has(path) || publicGroups.some(prefix => path.startsWith(prefix + '/'))) {
 		return next();
 	}
 
-	if (path.startsWith('/public/')) {
-		const expected = await c.env.kv.get(KvConst.PUBLIC_KEY);
-		if (!expected || c.req.header(constant.TOKEN_HEADER) !== expected) {
-			throw new BizError(t('publicTokenFail'), 401);
-		}
-		return next();
-	}
-
-	const user = await getAuthSession(c, c.req.header(constant.TOKEN_HEADER));
+	const user = await getAuthSession(c, c.req.header(constant.TOKEN_HEADER), routePermissions.get(path));
 	if (!user) {
 		throw new BizError(t('authExpired'), 401);
 	}
 
-	const permission = routePermissions.get(path);
-	if (permission && !await permService.has(c, user, permission)) {
-		throw new BizError(t('unauthorized'), 403);
-	}
-
 	if (!dayjs().isSame(user.activeTime, 'day')) {
-		await userService.updateUserInfo(c, user.userId);
+		await Promise.all([
+			userService.updateUserInfo(c, user.userId),
+			refreshAuthExpiration(c, user.userId)
+		]);
 	}
 
 	c.set('user', user);

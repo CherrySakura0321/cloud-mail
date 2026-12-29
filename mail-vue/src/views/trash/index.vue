@@ -31,7 +31,6 @@ onMounted(() => {
   emailStore.trashScroll = scroll
 })
 
-// 摘要和完整邮件共用同一组分页参数，确保两次请求从相同位置开始。
 function getEmailList(emailId, size, createTime) {
   const params = search.searchParams
   return emailList({folder: 'trash', emailId, size, full: 0, createTime}, params)

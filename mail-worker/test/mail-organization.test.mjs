@@ -5,13 +5,21 @@ import { dbInit, fixture } from './fixture.mjs';
 test('clean install and repeat initialization preserve permissions and the one settings row', async t => {
 	const { env, init, sqlite, request } = fixture(t);
 	env.password = 'fixture-administrator-password';
-	assert.equal((await request('/init/wrong-secret')).status, 403);
+	for (const path of ['/init/fixture', '/int/fixture']) {
+		const response = await request(path);
+		assert.equal(response.status, 200);
+		assert.match(await response.text(), /initializes automatically/);
+	}
+	assert.equal(sqlite.prepare("SELECT name FROM sqlite_master WHERE name = 'setting'").get(), undefined);
 	await init();
 	await init();
 	assert.equal(sqlite.prepare('SELECT count(*) AS n FROM setting').get().n, 1);
 	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM perm WHERE perm_key LIKE 'ai:%'").get().n, 5);
 	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM account WHERE email = 'admin@example.test'").get().n, 1);
 	assert.ok(sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_email_folder'").get());
+	env.admin = 'next-admin@example.test';
+	assert.equal((await request('/setting/websiteConfig')).code, 200);
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM account WHERE email = 'next-admin@example.test'").get().n, 1);
 });
 
 test('partial historical schema upgrades preserve values, owners, links and mail IDs', async t => {

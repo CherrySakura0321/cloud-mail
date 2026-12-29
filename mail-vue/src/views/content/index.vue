@@ -49,8 +49,8 @@
             <div class="address-meta">
               <div class="send"><span class="send-source">{{$t('from')}}</span>
                 <div class="send-name" ref="sendNameRef" :class="{ 'is-wrapped': senderWrapped }">
-                  <span class="send-name-title">{{ email.name }}</span>
-                  <span class="send-email"><{{ email.sendEmail }}></span>
+                  <span v-if="senderName" class="send-name-title">{{ senderName }}</span>
+                  <span class="send-email">{{ senderName ? '<' + email.sendEmail + '>' : email.sendEmail }}</span>
                   <span class="sent-via" v-if="sentViaEmail">
                     <el-tooltip effect="dark" :content="$t('sentVia', { email: sentViaEmail })">
                       <span>
@@ -60,8 +60,14 @@
                   </span>
                 </div>
               </div>
-              <div class="receive"><span class="source">{{$t('recipient')}}</span><span class="receive-email">{{  formateReceive(email.recipient) }}</span></div>
+              <div class="receive">
+                <span class="source">{{$t('recipient')}}</span>
+                <span class="receive-email">
+                  <template v-for="(item, index) in toRecipients" :key="index">{{ index ? ', ' : '' }}<span v-if="item.name" class="recipient-name">{{ item.name + ' ' }}</span>{{ item.address }}</template>
+                </span>
+              </div>
               <div class="receive" v-if="ccText"><span class="source">{{$t('cc')}}</span><span class="receive-email">{{ ccText }}</span></div>
+              <div class="receive" v-if="bccText"><span class="source">{{$t('bcc')}}</span><span class="receive-email">{{ bccText }}</span></div>
               <div class="date">
                 <div>{{ formatDetailDate(email.createTime) }}</div>
               </div>
@@ -181,6 +187,7 @@ import {EmailUnreadEnum} from "@/enums/email-enum.js";
 import {callWriter} from "@/utils/writer-utils.js";
 import { hasPerm } from '@/perm/perm.js';
 import { emailTextFromHtml } from '@/utils/email-html.js';
+import { recipients } from '@/utils/mail-recipients.js';
 import { useMailActions } from '@/composables/useMailActions.js';
 import ActionTip from '@/components/email-scroll/action-tip.vue';
 import FolderMenu from '@/components/email-scroll/folder-menu.vue';
@@ -191,8 +198,7 @@ const uiStore = useUiStore();
 const settingStore = useSettingStore();
 const accountStore = useAccountStore();
 const emailStore = useEmailStore();
-const { changeMail, restoreMail } = useMailActions();
-const markingRead = ref(false);
+const { changeMail, restoreMail, readState, setReadState } = useMailActions();
 const changingStar = ref(false);
 const router = useRouter()
 const route = useRoute()
@@ -217,18 +223,18 @@ const aiMetadata = ref({})
 
 
 const email = computed(() => emailStore.contentData.email || {
-  emailId: 0,
-  attList: [],
-  content: '',
-  text: '',
-  recipient: '[]',
+  emailId: 0, attList: [], content: '', text: '', recipient: '[]',
 })
 
-const readLabel = computed(() => email.value.unread === EmailUnreadEnum.UNREAD ? 'markAsRead' : 'markAsUnread')
+const markingRead = computed(() => emailStore.pendingReads.has(email.value.emailId))
+const readLabel = computed(() => readState(email.value) === EmailUnreadEnum.UNREAD ? 'markAsRead' : 'markAsUnread')
+const senderName = computed(() => email.value.name?.trim())
+const toRecipients = computed(() => recipients(email.value))
 const ccText = computed(() => formateReceive(email.value.cc))
+const bccText = computed(() => email.value.type === 1 ? formateReceive(email.value.bcc) : '')
 
 const sentViaEmail = computed(() => {
-  const raw = String(email.value.senderEmail || '').trim()
+  const raw = String(email.value?.senderEmail || '').trim()
   if (!raw) return ''
   const matched = raw.match(/<([^>]+)>/)
   const address = (matched ? matched[1] : raw).trim()
@@ -286,20 +292,12 @@ watch(() => emailStore.contentData.email, message => {
   void setRead(message, EmailUnreadEnum.READ)
 }, { flush: 'post' })
 
-async function setRead(message, unread) {
-  if (markingRead.value) return
-  markingRead.value = true
-  const request = detailRequest
-  try {
-    await emailRead([message.emailId], unread)
-    if (request === detailRequest) emailStore.markListRead(message.emailId, unread)
-  } catch {} finally {
-    markingRead.value = false
-  }
+function setRead(message, unread) {
+  return setReadState([message.emailId], unread, emailRead)
 }
 
 function toggleUnread() {
-  const unread = email.value.unread === EmailUnreadEnum.UNREAD ? EmailUnreadEnum.READ : EmailUnreadEnum.UNREAD
+  const unread = readState(email.value) === EmailUnreadEnum.UNREAD ? EmailUnreadEnum.READ : EmailUnreadEnum.UNREAD
   return setRead(email.value, unread)
 }
 
@@ -697,12 +695,18 @@ function handleAiTag() {
         }
       }
 
+      .send-name-title,
+      .recipient-name {
+        color: var(--el-text-color-primary);
+        font-weight: normal;
+      }
+
       .receive {
         .receive-email {
           max-width: 700px;
           word-break: break-word;
         }
-        span:nth-child(2) {
+        > span:nth-child(2) {
           color: var(--regular-text-color);
         }
       }
@@ -717,6 +721,7 @@ function handleAiTag() {
         font-weight: bold;
         text-align: left;
       }
+
     }
   }
 }

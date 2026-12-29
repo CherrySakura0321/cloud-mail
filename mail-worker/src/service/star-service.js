@@ -4,7 +4,7 @@ import emailService from './email-service';
 import BizError from '../error/biz-error';
 import { and, desc, eq, lt, sql, inArray } from 'drizzle-orm';
 import email from '../entity/email';
-import { emailListColumns, emailBriefColumns } from '../lib/email-list-columns';
+import { emailBriefColumns, emailListColumns } from '../lib/email-list-columns';
 import { emailConst, isDel } from '../const/entity-const';
 import { t } from '../i18n/i18n'
 import account from '../entity/account';

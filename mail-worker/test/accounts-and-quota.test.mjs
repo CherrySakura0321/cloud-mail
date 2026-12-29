@@ -2,6 +2,29 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fixture } from './fixture.mjs';
 const { default: userService } = await import('../src/service/user-service.js');
+const { default: emailService } = await import('../src/service/email-service.js');
+
+test('D1 sessions override stale legacy KV after logout and keep active permissions current', async t => {
+	const { env, init, request, sqlite, session } = fixture(t);
+	await init();
+	const account = { email: 'one@example.test', password: 'fixture-password' };
+	const post = (path, body) => request(path, { method: 'POST', body });
+	assert.equal((await post('/register', account)).code, 200);
+	const legacy = await session(1, account.email);
+	const stale = await env.kv.get('auth-uid:1');
+	assert.equal((await request('/folder/list', { authorization: legacy })).code, 200);
+	assert.equal((await request('/logout', { method: 'DELETE', authorization: legacy })).code, 200);
+	assert.ok(sqlite.prepare("SELECT 1 FROM cache WHERE key = 'auth-uid:1'").get());
+	await env.kv.put('auth-uid:1', stale);
+	assert.equal((await request('/folder/list', { authorization: legacy })).code, 401);
+
+	const { data: { token } } = await post('/login', account);
+	assert.equal((await request('/my/loginUserInfo', { authorization: token })).data.account.userId, 1);
+	sqlite.exec("DELETE FROM role_perm WHERE perm_id = (SELECT perm_id FROM perm WHERE perm_key = 'folder:add')");
+	const denied = await request('/folder/add', { method: 'POST', authorization: token, body: { name: 'Denied' } });
+	assert.equal(denied.code, 403);
+	assert.equal((await request('/public/genToken', { authorization: token })).status, 404);
+});
 
 test('reactivation requires the original owner and revokes older sessions', async t => {
 	const { init, request, sqlite } = fixture(t);
@@ -79,6 +102,54 @@ test('concurrent sends reserve daily quota and failed recipients release their r
 	await userService.reserveSendCount(context, 1, role, 1);
 	await userService.releaseSendCount(context, oldReservation, 1);
 	assert.equal(sqlite.prepare('SELECT send_count AS n FROM user WHERE user_id = 1').get().n, 1);
+});
+
+test('mail and attachment rows commit together, and sent recipient names stay within the owner', async t => {
+	const { env, init, request, sqlite, session } = fixture(t);
+	await init();
+	sqlite.exec(`
+		INSERT INTO role_perm (role_id, perm_id) SELECT 1, perm_id FROM perm WHERE perm_key = 'email:send';
+		INSERT INTO user (user_id, email, password, salt) VALUES
+			(1, 'one@example.test', '', ''), (2, 'two@example.test', '', '');
+		INSERT INTO account (account_id, user_id, email) VALUES
+			(1, 1, 'one@example.test'), (2, 2, 'two@example.test');
+		INSERT INTO email (account_id, user_id, send_email, name) VALUES
+			(1, 1, 'outside@external.test', 'Own contact'),
+			(2, 2, 'outside@external.test', 'Other user contact');
+		CREATE TRIGGER reject_fixture_attachment BEFORE INSERT ON attachments WHEN NEW.filename = 'blocked.txt'
+			BEGIN SELECT RAISE(ABORT, 'fixture attachment failure'); END;
+	`);
+	env.email = { async send() { return { messageId: 'fixture-provider-id' }; } };
+	const uploads = [];
+	env.r2 = { async put(key) { uploads.push(key); } };
+	const authorization = await session(1, 'one@example.test');
+	const send = filename => request('/email/send', {
+		method: 'POST', authorization, body: {
+			accountId: 1, receiveEmail: ['outside@external.test'], subject: 'Fixture sent',
+			content: '<p>Sent text</p>', text: 'Sent text',
+			attachments: [{ content: 'YQ==', filename, type: 'text/plain' }]
+		}
+	});
+	assert.equal((await send('blocked.txt')).code, 500);
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM email WHERE type = 1").get().n, 0);
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM mail_send_daily").get().n, 0);
+	assert.deepEqual(uploads, []);
+
+	const sent = await send('good.txt');
+	assert.equal(sent.code, 200, sent.message);
+	const [row] = sent.data;
+	assert.equal(JSON.parse(row.recipient)[0].name, 'Own contact');
+	assert.equal(row.attList[0].emailId, row.emailId);
+	assert.equal(row.summary, 'Sent text');
+	assert.equal(uploads.length, 1);
+
+	const inbound = { subject: 'Fixture received', userId: 1, accountId: 1, text: 'Received text', recipient: '[]' };
+	const file = { content: Uint8Array.of(98), filename: 'blocked.txt', mimeType: 'text/plain' };
+	await assert.rejects(() => emailService.receive({ env }, inbound, [file], ''), /fixture attachment failure/);
+	assert.equal(sqlite.prepare("SELECT count(*) AS n FROM email WHERE subject = 'Fixture received'").get().n, 0);
+	const received = await emailService.receive({ env }, inbound, [{ ...file, filename: 'received.txt' }], '');
+	assert.equal(sqlite.prepare('SELECT filename FROM attachments WHERE email_id = ?').get(received.emailId).filename, 'received.txt');
+	assert.equal(uploads.length, 2);
 });
 
 test('deleting a role moves its users and disables invitations without erasing registration history', async t => {

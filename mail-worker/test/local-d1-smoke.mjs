@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import './fixture.mjs';
 import { seedAiPermissions } from '../src/init/permissions.js';
 import cryptoUtils from '../src/utils/crypto-utils.js';
+import KvConst from '../src/const/kv-const.js';
 import { readEventData } from '../../shared/sse.mjs';
 
 const require = createRequire(import.meta.url);
@@ -44,7 +45,7 @@ async function mockAiGateway(request) {
 
 const worker = name => ({
     name, scriptPath, modules: true, modulesRoot: dirname(scriptPath),
-    compatibilityDate: '2025-06-04', compatibilityFlags: ['nodejs_als'],
+    compatibilityDate: '2026-12-07', compatibilityFlags: ['nodejs_als'],
     d1Databases: { db: name + '-db' }, kvNamespaces: { kv: name + '-kv' },
     bindings: { jwt_secret: jwtSecret, admin: 'admin@example.test', domain: ['example.test'] },
     outboundService: mockAiGateway
@@ -105,11 +106,14 @@ try {
     }
     for (const [name, db] of [['fresh', freshDb], ['fork', forkDb], ['upstream', upstreamDb]]) {
         const endpoint = await runtime.getWorker(name);
+        const kv = await runtime.getKVNamespace('kv', name);
+        const notice = await requestResponse(endpoint, '/init/legacy-route');
+        assert.equal(notice.status, 200);
+        assert.match(await notice.text(), /自动初始化/);
         assert.equal((await request(endpoint, '/setting/websiteConfig')).code, 200);
         for (let attempt = 0; attempt < 2; attempt++) {
-            const response = await endpoint.fetch('http://fixture.test/api/init/' + jwtSecret);
-            assert.equal(response.status, 200);
-            assert.equal(await response.text(), 'success');
+            await kv.delete(KvConst.SETTING);
+            assert.equal((await request(endpoint, '/setting/websiteConfig')).code, 200);
         }
         assert.equal(await db.prepare("SELECT count(*) FROM perm WHERE perm_key LIKE 'ai:%'").first('count(*)'), 5);
         if (name !== 'fresh') {

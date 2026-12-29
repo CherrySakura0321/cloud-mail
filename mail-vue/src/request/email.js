@@ -1,9 +1,13 @@
 import http from '@/axios/index.js';
 
+export function emailMessage(emailId, admin = false, signal, noMsg = false) {
+    return http.get(admin ? '/allEmail/message' : '/email/message', {params: {emailId}, signal, noMsg})
+}
+
 // 回收站翻页时同时传入上一页末条的 emailId 和 createTime。
 export function emailList(params, searchParams = {}) {
     const {type: searchType, text, startDate, endDate} = searchParams
-    return http.get('/email/list', {params: {...params, searchType, text, startDate, endDate}})
+    return http.get('/email/list', {params: {...params, count: params.emailId ? 0 : undefined, searchType, text, startDate, endDate}})
 }
 
 // 普通列表的删除操作只将邮件移入回收站。
@@ -55,9 +59,9 @@ export function emailSetTags(emailIds, tagIds, mode) {
 }
 
 export function emailListByFolder(folderId, emailId, size, {timeSort, ...search} = {}) {
-    return http.get('/email/list-by-folder', {params: {folderId, emailId, size, full: 0, timeSort, text: search.text, searchType: search.type, startDate: search.startDate, endDate: search.endDate}})
+    return http.get('/email/list-by-folder', {params: {folderId, emailId, size, full: 0, count: emailId ? 0 : undefined, timeSort, text: search.text, searchType: search.type, startDate: search.startDate, endDate: search.endDate}})
 }
 
 export function emailListByTag(tagId, emailId, size, {timeSort, ...search} = {}) {
-    return http.get('/email/list-by-tag', {params: {tagId, emailId, size, full: 0, timeSort, text: search.text, searchType: search.type, startDate: search.startDate, endDate: search.endDate}})
+    return http.get('/email/list-by-tag', {params: {tagId, emailId, size, full: 0, count: emailId ? 0 : undefined, timeSort, text: search.text, searchType: search.type, startDate: search.startDate, endDate: search.endDate}})
 }

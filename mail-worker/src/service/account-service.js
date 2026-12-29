@@ -191,8 +191,8 @@ const accountService = {
 		await orm(c).insert(account).values(list).run();
 	},
 
-	async selectUserAccountCountList(c, userIds, del = isDel.NORMAL) {
-		const result = await orm(c)
+	userAccountCountQuery(db, userIds, del = isDel.NORMAL) {
+		return db
 			.select({
 				userId: account.userId,
 				count: count(account.accountId)
@@ -202,8 +202,7 @@ const accountService = {
 				inArray(account.userId, userIds),
 				eq(account.isDel, del)
 			))
-			.groupBy(account.userId)
-		return result;
+			.groupBy(account.userId);
 	},
 
 	async countUserAccount(c, userId) {

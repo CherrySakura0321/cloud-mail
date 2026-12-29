@@ -70,13 +70,12 @@ Also exports: `email` (Cloudflare Email Worker handler for incoming mail) and `s
 A single global middleware:
 
 - `exclude` list — public paths, no auth
-- `/public/*` — authenticated by a public API token stored in KV
-- everything else — the JWT and KV session token are checked alongside the user's current status and session version in D1. Downstream handlers receive the user through `c.get('user')`.
+- everything else — the JWT and D1 session record are checked alongside the user's current status and session version in D1. Legacy KV sessions are supported until they expire or are replaced. Downstream handlers receive the user through `c.get('user')`.
 - The permission map in `security.js` associates endpoints with role keys. The configured administrator bypasses permission checks. Register each endpoint that serves privileged data or actions.
 
 ### Database migrations (mail-worker/src/init/init.js)
 
-Initialization creates the base tables and applies additive migrations. Check existing columns with `PRAGMA table_info`, use D1 batches for related writes, and allow unexpected SQL failures to reach initialization. `GET /api/init/:jwt_secret` runs this sequence after deployment.
+The first request that loads settings initializes the database and applies additive migrations. Check existing columns with `PRAGMA table_info`, use D1 batches for related writes, and propagate unexpected SQL failures. The legacy initialization URLs return a notice.
 
 ### i18n (both sides)
 
@@ -93,7 +92,7 @@ Backend translations use a request-scoped i18next translator. The default langua
 
 ## Deployment
 
-GitHub Actions on push to `main` (paths `mail-worker/**`, `mail-vue/**`): installs deps, fills `wrangler-action.toml` from repo vars/secrets (creating D1/KV if missing), deploys with wrangler, then calls `/api/init/:jwt_secret` to run migrations. Config lives in repo variables/secrets (`DOMAIN`, `ADMIN`, `JWT_SECRET`, `CLOUDFLARE_API_TOKEN`, …) — see the workflow file and `doc/github-action.md`.
+GitHub Actions on push to `main` (paths `mail-worker/**`, `mail-vue/**`) installs dependencies, fills `wrangler-action.toml` from repo vars/secrets (creating D1/KV if missing), and deploys with Wrangler. The Worker initializes the database when it first loads settings. See the workflow and `doc/github-action.md` for configuration.
 
 ## CodeGraph
 

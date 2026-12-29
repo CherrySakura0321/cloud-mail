@@ -5,6 +5,7 @@
                :getEmailList="getEmailList"
                :time-sort="params.timeSort"
                :grouped="isFolderView || isTagView"
+               :folder-id="isFolderView ? folderId : undefined"
                :emailDelete="emailDelete"
                :star-add="starAdd"
                :star-cancel="starCancel"
@@ -190,8 +191,10 @@ async function getEmailList(emailId, size) {
   const accountId = accountStore.currentAccountId
   const allReceive = accountStore.currentAccount.allReceive
   const data = await emailList({ accountId, allReceive, emailId, timeSort: params.timeSort, size, type: 0, folderId: 0, full: 0 }, search)
-  data.latestEmail.reqAccountId = accountId
-  data.latestEmail.allReceive = allReceive
+  if (data.latestEmail) {
+    data.latestEmail.reqAccountId = accountId
+    data.latestEmail.allReceive = allReceive
+  }
   return data
 }
 

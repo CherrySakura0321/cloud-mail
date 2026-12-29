@@ -26,6 +26,9 @@ let nextAi = { parts: [] };
 let lastAiMessages;
 let releaseAi;
 let sentDraft;
+let releaseDelete;
+let pendingDelete;
+let messageRequests = 0;
 env.ai = {
     async run(_model, { messages }) {
         lastAiMessages = messages;
@@ -68,6 +71,7 @@ const server = createServer(async (req, res) => {
         const localUrl = new URL(req.url, base);
         if (localUrl.pathname.startsWith('/api/')) {
             localUrl.pathname = localUrl.pathname.slice(4);
+            if (localUrl.pathname === '/email/message') messageRequests++;
             const init = { method: req.method, headers: req.headers };
             if (!['GET', 'HEAD'].includes(req.method)) {
                 const chunks = [];
@@ -78,6 +82,14 @@ const server = createServer(async (req, res) => {
                 sentDraft = JSON.parse(init.body.toString());
                 res.writeHead(200, { 'content-type': 'application/json' });
                 res.end(JSON.stringify({ code: 200, data: [{ emailId: 99, subject: sentDraft.subject }] }));
+                return;
+            }
+            if (localUrl.pathname === '/email/delete' && pendingDelete) {
+                const responseGate = pendingDelete;
+                pendingDelete = null;
+                await responseGate;
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ code: 500, message: 'Fixture delete rejected' }));
                 return;
             }
             const response = await app.fetch(new Request(localUrl, init), env);
@@ -134,9 +146,14 @@ try {
     page.on('pageerror', error => errors.push(error.message));
 
     await page.goto(base + '/email-folder/1', { waitUntil: 'domcontentloaded' });
+    const prefetched = page.waitForResponse(response => new URL(response.url()).pathname === '/api/email/message');
+    await page.getByText('Fixture message', { exact: true }).hover();
+    await prefetched;
+    const detailRequests = messageRequests;
     await page.getByText('Fixture message', { exact: true }).click();
     await page.waitForURL(/\/messages\/1/);
     await page.getByText('Fixture message body', { exact: true }).waitFor();
+    assert.equal(messageRequests, detailRequests);
     assert.match(page.url(), /\/messages\/1/);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.getByText('Fixture message body', { exact: true }).waitFor();
@@ -145,7 +162,7 @@ try {
     await page.getByRole('dialog').getByText('Fixture Tag', { exact: true }).click();
     await page.locator('.tag-badge').getByText('Fixture Tag').waitFor();
     assert.equal(sqlite.prepare('SELECT tag_id FROM email_tag WHERE email_id = 1').get().tag_id, 1);
-    console.log('PASS folder list, direct details reload and tag update');
+    console.log('PASS hover prefetch reused, direct details reload and tag update');
 
     await page.goto(base + '/email-folder/1', { waitUntil: 'domcontentloaded' });
     await page.getByText('Second fixture', { exact: true }).click({ button: 'right' });
@@ -161,8 +178,24 @@ try {
     assert.equal(sqlite.prepare('SELECT count(*) AS total FROM email_tag WHERE tag_id = 1').get().total, 0);
     console.log('PASS row context menu and batch tag removal');
 
+    const failedDelete = Promise.withResolvers();
+    pendingDelete = failedDelete.promise;
+    releaseDelete = failedDelete.resolve;
     await page.getByText('Second fixture', { exact: true }).click({ button: 'right' });
     await page.getByText('Move to Trash', { exact: true }).click();
+    await page.getByText('Second fixture', { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(sqlite.prepare('SELECT is_del FROM email WHERE email_id = 2').get().is_del, 0);
+    releaseDelete();
+    await page.getByText('Second fixture', { exact: true }).waitFor();
+    console.log('PASS optimistic removal restores the row when the request fails');
+
+    await page.goto(base + '/email-folder/1', { waitUntil: 'domcontentloaded' });
+    await page.getByText('Second fixture', { exact: true }).click({ button: 'right' });
+    const [deleted] = await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === '/api/email/delete'),
+        page.getByText('Move to Trash', { exact: true }).click()
+    ]);
+    assert.equal((await deleted.json()).code, 200);
     await page.getByText('Second fixture', { exact: true }).waitFor({ state: 'hidden' });
     assert.equal(sqlite.prepare('SELECT is_del FROM email WHERE email_id = 2').get().is_del, 2);
     await page.locator('.el-menu-item').getByText('Trash', { exact: true }).click();
@@ -279,6 +312,7 @@ try {
     await aiDialog.getByRole('button', { name: 'Insert to Editor', exact: true }).click();
     await body.getByRole('heading', { name: 'Reply draft' }).waitFor();
     const original = body.locator('[data-mail-quote="body"]');
+    assert.match(await body.innerHTML(), /Fixture message body/);
     await original.getByText('Fixture message body').waitFor();
     await page.evaluate(() => {
         const textarea = document.querySelector('.write-box .editor-box textarea');
@@ -322,6 +356,7 @@ try {
     assert.deepEqual(errors, []);
 } finally {
     releaseAi?.();
+    releaseDelete?.();
     await browser?.close();
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

@@ -1,11 +1,18 @@
 import { defineStore } from 'pinia'
 import { EmailUnreadEnum } from '@/enums/email-enum.js'
-import { sanitizeEmailHtml } from '@/utils/email-html.js'
-import { emailDetail, emailMove, emailSetTags } from '@/request/email.js'
-import { allEmailDetail } from '@/request/all-email.js'
+import { emailDetail, emailMessage, emailMove, emailSetTags } from '@/request/email.js'
+
+const DETAIL_LIMIT = 50
+const DETAIL_TTL = 5 * 60 * 1000
+const detailKey = (id, admin) => (admin ? 'admin:' : 'mail:') + Number(id)
 
 export const useEmailStore = defineStore('email', {
     state: () => ({
+        details: new Map(),
+        detailRequests: new Map(),
+        pendingRemovals: new Map(),
+        pendingReads: new Map(),
+        pendingMoves: new Map(),
         mailChange: null,
         trashScroll: null,
         mailboxSearches: {},
@@ -30,20 +37,66 @@ export const useEmailStore = defineStore('email', {
         setSearchParams(params) {
             this.searchParams = { ...this.searchParams, ...params }
         },
-        async loadDetail(emailId, allMail = false, mailbox) {
-            const token = localStorage.getItem('token')
-            const message = await (allMail ? allEmailDetail(emailId) : emailDetail(emailId, mailbox))
-            if (token !== localStorage.getItem('token')) return null
-            return {
-                ...message,
-                content: message.content ? sanitizeEmailHtml(message.content) : '',
-                attList: message.attList ?? [],
+        cachedDetail(emailId, allMail = false) {
+            const item = this.details.get(detailKey(emailId, allMail))
+            if (item?.token === localStorage.getItem('token') && item.expires > Date.now()) {
+                return item.message
             }
+            return null
+        },
+        clearDetails() {
+            for (const { controller } of this.detailRequests.values()) controller.abort()
+            this.detailRequests.clear()
+            this.details.clear()
+        },
+        removeDetails(ids) {
+            for (const id of ids) {
+                for (const admin of [false, true]) {
+                    const key = detailKey(id, admin)
+                    this.detailRequests.get(key)?.controller.abort()
+                    this.detailRequests.delete(key)
+                    this.details.delete(key)
+                }
+            }
+        },
+        async loadDetail(emailId, allMail = false, mailbox, quiet = false) {
+            const token = localStorage.getItem('token')
+            if (!token) return null
+            const key = detailKey(emailId, allMail)
+            let message = this.cachedDetail(emailId, allMail)
+            if (!message) {
+                let pending = this.detailRequests.get(key)
+                if (!pending || pending.token !== token) {
+                    pending?.controller.abort()
+                    const controller = new AbortController()
+                    const promise = emailMessage(emailId, allMail, controller.signal, quiet)
+                        .then(result => {
+                            if (token !== localStorage.getItem('token') || controller.signal.aborted) return null
+                            const message = { ...result, attList: result.attList ?? [] }
+                            this.details.delete(key)
+                            this.details.set(key, { message, token, expires: Date.now() + DETAIL_TTL })
+                            if (this.details.size > DETAIL_LIMIT) this.details.delete(this.details.keys().next().value)
+                            return message
+                        }).finally(() => {
+                            if (this.detailRequests.get(key)?.promise === promise) this.detailRequests.delete(key)
+                        })
+                    pending = { promise, controller, token }
+                    this.detailRequests.set(key, pending)
+                }
+                message = await pending.promise
+            }
+            if (!message || token !== localStorage.getItem('token')) return null
+            // A message opened through a mailbox route must still belong to that state.
+            if (mailbox && !allMail && message.isDel !== (mailbox === 'trash' ? 2 : 0)) {
+                return emailDetail(emailId, mailbox)
+            }
+            return message
         },
         updateMessages(ids, update) {
             const wanted = new Set(ids)
             const selected = this.contentData.email
-            const visible = [selected, ...[this.emailScroll, this.starScroll, this.sendScroll, this.trashScroll].flatMap(scroll => scroll?.emailList ?? [])]
+            const cached = [...this.details.values()].map(item => item.message)
+            const visible = [selected, ...cached, ...[this.emailScroll, this.starScroll, this.sendScroll, this.trashScroll].flatMap(scroll => scroll?.emailList ?? [])]
             for (const message of new Set(visible)) {
                 if (message && wanted.has(message.emailId)) update(message)
             }

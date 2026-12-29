@@ -6,11 +6,10 @@ import account from '../entity/account';
 import { star } from '../entity/star';
 import { idValues, mailIds } from '../utils/mail-ids';
 import { normalizeDomainList } from '../utils/domain-uitls';
-import { and, asc, count, desc, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, getTableColumns, inArray, lt, sql } from 'drizzle-orm';
 import role from '../entity/role';
 import { toUtc } from '../utils/date-uitil';
 import { emailConst, isDel, roleConst, settingConst, userConst } from '../const/entity-const';
-import KvConst from '../const/kv-const';
 import cryptoUtils from '../utils/crypto-utils';
 import emailService from './email-service';
 import dayjs from 'dayjs';
@@ -25,6 +24,7 @@ import {oauth} from "../entity/oauth";
 import oauthService from "./oauth-service";
 import settingService from './setting-service';
 import userContext from '../security/user-context';
+import { readAuthInfo, revokeAuthInfo, writeAuthInfo } from '../security/auth-session';
 
 // Both registration and administrator recovery use the same owner-guarded mailbox write.
 function restorePrimaryMailbox(db, name, ownerQuery, values) {
@@ -40,39 +40,46 @@ function restorePrimaryMailbox(db, name, ownerQuery, values) {
 const userService = {
 
 	async loginUserInfo(c, userId) {
+		const db = orm(c);
+		// D1 batch 按列名返回结果，关联查询中的同名字段需要不同的别名。
+		const profile = db.select({
+			userId: sql`${user.userId}`.as('profile_id'),
+			email: sql`${user.email}`.as('profile_email'),
+			sendCount: sql`${user.sendCount}`.as('profile_send_count'),
+			sendCountDay: user.sendCountDay,
+			type: user.type,
+			account,
+			role: {
+				...getTableColumns(role),
+				name: sql`${role.name}`.as('role_name'),
+				createTime: sql`${role.createTime}`.as('role_create_time'),
+				sort: sql`${role.sort}`.as('role_sort'),
+				userId: sql`${role.userId}`.as('role_user_id')
+			}
+		}).from(user)
+			.leftJoin(account, and(eq(account.userId, user.userId),
+				sql`${account.email} COLLATE NOCASE = ${user.email}`))
+			.leftJoin(role, eq(role.roleId, user.type))
+			.where(and(eq(user.userId, userId), eq(user.isDel, isDel.NORMAL)))
+			.limit(1);
 
-		const userRow = await userService.selectById(c, userId);
-
-		if (!userRow) {
+		const [[info], perms] = await db.batch([profile, permService.userPermKeysQuery(db, userId)]);
+		if (!info?.account) {
 			throw new BizError(t('authExpired'), 401);
 		}
 
-		const [account, roleRow, permKeys] = await Promise.all([
-			accountService.selectByEmailIncludeDel(c, userRow.email),
-			roleService.selectById(c, userRow.type),
-			userRow.email === c.env.admin ? Promise.resolve(['*']) : permService.userPermKeys(c, userId)
-		]);
-
-		if (account?.userId !== userId) throw new BizError(t('noUserAccount'), 404);
-		const user = {};
-		user.userId = userRow.userId;
-		user.sendCount = roleRow?.sendType === roleConst.sendType.DAY && userRow.sendCountDay !== toUtc().format('YYYY-MM-DD')
-			? 0 : userRow.sendCount;
-		user.email = userRow.email;
-		user.account = account;
-		user.name = account.name;
-		user.permKeys = permKeys;
-		user.role = roleRow;
-		user.type = userRow.type;
-
-		if (c.env.admin === userRow.email) {
-			user.role = constant.ADMIN_ROLE
-			user.type = 0;
-		}
-
-		return user;
+		const isAdmin = info.email === c.env.admin;
+		const { sendCountDay, ...publicProfile } = info;
+		return {
+			...publicProfile,
+			sendCount: info.role?.sendType === roleConst.sendType.DAY && sendCountDay !== toUtc().format('YYYY-MM-DD')
+				? 0 : info.sendCount,
+			name: info.account.name,
+			permKeys: isAdmin ? ['*'] : perms.map(row => row.permKey),
+			role: isAdmin ? constant.ADMIN_ROLE : info.role,
+			type: isAdmin ? 0 : info.type
+		};
 	},
-
 
 	async resetPassword(c, params, userId) {
 
@@ -90,12 +97,12 @@ const userService = {
 		}
 
 		const sessionToken = await userContext.getToken(c);
-		const authInfo = await c.env.kv.get(KvConst.AUTH_INFO + userId, { type: 'json' });
+		const authInfo = await readAuthInfo(c, userId);
 		if (!authInfo) {
 			return;
 		}
 		authInfo.tokens = sessionToken ? [sessionToken] : [];
-		await c.env.kv.put(KvConst.AUTH_INFO + userId, JSON.stringify(authInfo), { expirationTtl: constant.TOKEN_EXPIRE });
+		await writeAuthInfo(c, userId, authInfo);
 	},
 
 	selectByEmail(c, email) {
@@ -126,11 +133,11 @@ const userService = {
 		const { syncDelete } = await settingService.query(c);
 		if (syncDelete === settingConst.syncDelete.OPEN) {
 			await this.physicsDelete(c, { userIds: String(userId) });
-			await c.env.kv.delete(KvConst.AUTH_INFO + userId)
+		await revokeAuthInfo(c, userId);
 			return;
 		}
 		await orm(c).update(user).set({ isDel: isDel.DELETE, sessionVersion: sql`${user.sessionVersion} + 1` }).where(eq(user.userId, userId)).run();
-		await c.env.kv.delete(KvConst.AUTH_INFO + userId)
+		await revokeAuthInfo(c, userId);
 	},
 
 	async physicsDelete(c, { userIds }) {
@@ -185,7 +192,8 @@ const userService = {
 		}
 
 
-		const query = orm(c).select({
+		const db = orm(c);
+		const query = db.select({
 			...user,
 			username: oauth.username,
 			trustLevel: oauth.trustLevel,
@@ -202,24 +210,24 @@ const userService = {
 			query.orderBy(desc(user.userId));
 		}
 
-		const list = await query.limit(size).offset(num);
+		const [list, [{ total }]] = await db.batch([
+			query.limit(size).offset(num),
+			db.select({ total: count() }).from(user).where(and(...conditions))
+		]);
+		if (!list.length) return { list, total };
 
-		const { total } = await orm(c)
-			.select({ total: count() })
-			.from(user)
-			.where(and(...conditions)).get();
 		const userIds = list.map(user => user.userId);
 
 		const types = [...new Set(list.map(user => user.type))];
 
-		const [emailCounts, delEmailCounts, sendCounts, delSendCounts, accountCounts, delAccountCounts, roleList] = await Promise.all([
-			emailService.selectUserEmailCountList(c, userIds, emailConst.type.RECEIVE),
-			emailService.selectUserEmailCountList(c, userIds, emailConst.type.RECEIVE, isDel.DELETE),
-			emailService.selectUserEmailCountList(c, userIds, emailConst.type.SEND),
-			emailService.selectUserEmailCountList(c, userIds, emailConst.type.SEND, isDel.DELETE),
-			accountService.selectUserAccountCountList(c, userIds),
-			accountService.selectUserAccountCountList(c, userIds, isDel.DELETE),
-			roleService.selectByIdsHasPermKey(c, types,'email:send')
+		const [emailCounts, delEmailCounts, sendCounts, delSendCounts, accountCounts, delAccountCounts, roleList] = await db.batch([
+			emailService.userEmailCountQuery(db, userIds, emailConst.type.RECEIVE),
+			emailService.userEmailCountQuery(db, userIds, emailConst.type.RECEIVE, isDel.DELETE),
+			emailService.userEmailCountQuery(db, userIds, emailConst.type.SEND),
+			emailService.userEmailCountQuery(db, userIds, emailConst.type.SEND, isDel.DELETE),
+			accountService.userAccountCountQuery(db, userIds),
+			accountService.userAccountCountQuery(db, userIds, isDel.DELETE),
+			roleService.rolesWithPermissionQuery(db, types, 'email:send')
 		]);
 
 		const receiveMap = Object.fromEntries(emailCounts.map(item => [item.userId, item.count]));
@@ -297,7 +305,7 @@ const userService = {
 
 		const { password, userId } = params;
 		await this.resetPassword(c, { password }, userId);
-		await c.env.kv.delete(KvConst.AUTH_INFO + userId);
+		await revokeAuthInfo(c, userId);
 	},
 
 	async setStatus(c, params) {
@@ -311,7 +319,7 @@ const userService = {
 			.run();
 
 		if (Number(status) === userConst.status.BAN) {
-			await c.env.kv.delete(KvConst.AUTH_INFO + userId);
+			await revokeAuthInfo(c, userId);
 		}
 	},
 
@@ -371,7 +379,8 @@ const userService = {
 
 	async initAdmin(c) {
 		const { admin: email, password } = c.env;
-		if (!email || !password || await this.selectByEmailIncludeDel(c, email)) return;
+		if (!email || !password) return;
+		if (await this.selectByEmailIncludeDel(c, email)) return email;
 		const role = await roleService.selectDefaultRole(c);
 		if (!role) throw new BizError(t('roleNotExist'));
 		try {
@@ -379,6 +388,7 @@ const userService = {
 		} catch (error) {
 			if (error.code !== 409 || !await this.selectByEmail(c, email)) throw error;
 		}
+		return email;
 	},
 
 	async add(c, params) {
