@@ -138,7 +138,8 @@ export async function current(c, digest, touch = false) {
 	c.set('user', user);
 	const canSend = !row.readonly && (await permService.has(c, user, 'email:send'));
 	if (touch && now - (row.used || 0) > 30000) await run(c, 'UPDATE agent_link SET used=? WHERE id=? AND revoked=0', now, row.id);
-	return { ...row, ids, list, canSend, digest };
+	const canDelete = !row.readonly && (await permService.has(c, user, 'email:delete'));
+	return { ...row, sender: ids.includes(row.sender) ? row.sender : ids[0], ids, list, canSend, canDelete, digest };
 }
 
 export async function panel(c) {

@@ -11,7 +11,7 @@ export class MailHub extends DurableObject {
 		}
 
 		const pair = new WebSocketPair();
-		this.ctx.acceptWebSocket(pair[1]);
+		this.ctx.acceptWebSocket(pair[1], new URL(request.url).pathname === '/agent' ? ['agent'] : ['web']);
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	}
 
@@ -24,6 +24,12 @@ export class MailHub extends DurableObject {
 			} catch {
 				socket.close(1011, 'Delivery failed');
 			}
+		}
+	}
+
+	async checkAgents() {
+		for (const socket of this.ctx.getWebSockets('agent')) {
+			try { socket.send('{"type":"recheck"}'); } catch { socket.close(1011, 'Delivery failed'); }
 		}
 	}
 

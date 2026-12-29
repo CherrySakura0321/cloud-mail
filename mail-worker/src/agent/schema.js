@@ -2,6 +2,8 @@
 // later restores a soft-deleted row with the very same account_id.
 export async function migrateAgents(db) {
 	const queries = [
+		'CREATE TABLE IF NOT EXISTS agent_unused(key TEXT PRIMARY KEY)',
+
 		`CREATE TABLE IF NOT EXISTS agent (
    id TEXT PRIMARY KEY, owner INTEGER NOT NULL, name TEXT NOT NULL, site INTEGER NOT NULL,
    sender INTEGER NOT NULL, disabled INTEGER NOT NULL DEFAULT 0)`,
@@ -20,6 +22,11 @@ export async function migrateAgents(db) {
 		`CREATE TABLE IF NOT EXISTS agent_send(link TEXT, request TEXT, fingerprint TEXT NOT NULL, outcome TEXT, PRIMARY KEY(link, request))`,
 		`CREATE TABLE IF NOT EXISTS agent_draft(id TEXT PRIMARY KEY, owner INTEGER NOT NULL, account INTEGER NOT NULL,
    revision INTEGER NOT NULL, body TEXT NOT NULL, updated INTEGER NOT NULL)`,
+		...['UPDATE OF body', 'DELETE'].map(
+			(event, i) => `CREATE TRIGGER IF NOT EXISTS agent_garbage_${i} AFTER ${event} ON agent_draft BEGIN
+ INSERT OR IGNORE INTO agent_unused SELECT json_extract(value,'$.key') FROM json_each(OLD.body,'$.attachments');
+ END`,
+		),
 		'CREATE INDEX IF NOT EXISTS agent_drafts ON agent_draft(owner,account,updated)',
 		`CREATE TABLE IF NOT EXISTS agent_log(at INTEGER NOT NULL, actor INTEGER NOT NULL, link TEXT NOT NULL, action TEXT NOT NULL, result TEXT NOT NULL)`,
 		'CREATE INDEX IF NOT EXISTS agent_logs ON agent_log(at)',

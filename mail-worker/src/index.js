@@ -1,5 +1,6 @@
 import { cleanupAgents } from './agent/schema';
-import { protocol } from './agent/oauth';
+import { protocol } from './agent/transport';
+import { clearDraftFiles } from './agent/draft';
 import cache from './infra/cache';
 import app from './hono/webs';
 import { email } from './email/email';
@@ -41,6 +42,7 @@ export default {
 
 		if (url.pathname.startsWith('/oss/')) {
 			const key = url.pathname.slice('/oss/'.length);
+			if (key.startsWith('agent-drafts/')) return new Response(null, {status:404});
 			const resp = await r2Service.toObjResp({ env }, key);
 			return resp || new Response('Not Found', { status: 404 });
 		}
@@ -62,6 +64,7 @@ export default {
 
 		await cache({ env }).clearExpired();
 		await cleanupAgents(env);
+		await clearDraftFiles(env);
 		await verifyRecordService.clearRecord({ env })
 		await userService.resetDaySendCount({ env })
 		await emailService.autoClean({ env })
